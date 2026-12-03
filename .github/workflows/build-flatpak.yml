@@ -52,14 +52,14 @@ jobs:
           flatpak install --user -y flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "latest"
 
-      - name: Set up Python 3.14.7 (free-threaded)
+      - name: Set up Python 3.14.10 (free-threaded)
         run: |
-          uv python install 3.14.7+freethreaded
-          uv python pin 3.14.7+freethreaded
+          uv python install 3.14.10+freethreaded
+          uv python pin 3.14.10+freethreaded
 
       - name: Install Python dependencies
         run: uv sync

@@ -64,6 +64,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="5.2.1" date="2026-12-03">
+      <description>
+        <p>Maintenance release: framework, runtime and library updates</p>
+        <ul>
+          <li>Updated the UI framework (Flet) to 1.1.4, built on Flutter 3.47, which now draws the app with the Impeller renderer. The app keeps its existing look</li>
+          <li>Updated the bundled Python runtime to 3.14.10, a security release that stops trusting the compromised eMudhra intermediate certificate authority keys</li>
+          <li>Updated the other bundled libraries to their latest releases, including msgspec 0.23.0, which fixes encoding races on the free-threaded Python build the app uses</li>
+        </ul>
+      </description>
+    </release>
     <release version="5.2.0" date="2026-10-28">
       <description>
         <p>FSR 4 for Vulkan games and Radeon RX 6000, and AMD FidelityFX SDK 2.4.0</p>
