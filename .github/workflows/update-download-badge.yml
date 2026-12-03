@@ -14,10 +14,10 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Set up uv with Python 3.14.7 (free-threaded)
-      uses: astral-sh/setup-uv@v7
+    - name: Set up uv with Python 3.14.10 (free-threaded)
+      uses: astral-sh/setup-uv@v10.4.2
       with:
-        python-version: "3.14.7+freethreaded"
+        python-version: "3.14.10+freethreaded"
         enable-cache: true
 
     - name: Fetch download count and update README

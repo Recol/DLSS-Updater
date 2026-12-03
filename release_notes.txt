@@ -1,3 +1,24 @@
+Version 5.2.1:
+Changed:
+  - Updated the UI framework (Flet) from 1.0.5 to 1.1.4, built on Flutter
+    3.47. Windows and Linux now draw the app with Flutter's newer Impeller
+    renderer. Flet 1.1 also changed its default theme to plain white and grey
+    backgrounds; the app sets its theme to keep its existing tinted look, so
+    nothing changes visually.
+  - Updated the bundled Python runtime from 3.14.7 to 3.14.10 (free-threaded).
+    3.14.10 is a security release that stops trusting the compromised eMudhra
+    intermediate certificate authority keys.
+  - Updated the other bundled libraries to their latest releases (anyio
+    4.16.0, msgspec 0.23.0, niquests 3.21.3, winloop 0.8.4, rapidfuzz 3.14.7,
+    packaging 26.4, platformdirs 4.14.9, certifi 2026.11.20, urllib3-future,
+    charset-normalizer, filelock). msgspec 0.23 fixes encoding races on the
+    free-threaded Python build this app runs on.
+  - Updated the build and CI tooling (PyInstaller hooks, flake8, ruff,
+    pytest-asyncio, pytest-codspeed, setup-uv, CodSpeed, OSV-Scanner and CodeQL
+    actions).
+  - Replaced pylint with Astral's ty type checker (1.1.0), run through uvx in
+    CI rather than installed as a project dependency.
+
 Version 5.2.0:
 Added:
   - FSR 4 now comes to Vulkan games. A Vulkan game that ships only FSR 3.1

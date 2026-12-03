@@ -591,6 +591,10 @@ def build_page_theme(is_dark: bool) -> ft.Theme:
     """
     return ft.Theme(
         color_scheme_seed=MD3Colors.PRIMARY if is_dark else MD3Colors.PRIMARY_LIGHT,
+        # Flet 1.1.0 made seeded themes' surfaces neutral (white / #121212) by
+        # default; TONAL keeps the seed-tinted Material 3 surfaces this app was
+        # designed against (every themed surface not set explicitly in MD3Colors).
+        surfaces=ft.ThemeSurfaces.TONAL,
         use_material3=True,
         scrollbar_theme=build_scrollbar_theme(is_dark),
     )

@@ -134,13 +134,13 @@ if ! command -v uv &> /dev/null; then
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# Use Python 3.14.7 free-threaded for Linux builds (matches Windows / .python-version)
-if ! uv python list | grep -q "3.14.7+freethreaded"; then
-    echo "Installing Python 3.14.7 (free-threaded)..."
-    uv python install 3.14.7+freethreaded
+# Use Python 3.14.10 free-threaded for Linux builds (matches Windows / .python-version)
+if ! uv python list | grep -q "3.14.10+freethreaded"; then
+    echo "Installing Python 3.14.10 (free-threaded)..."
+    uv python install 3.14.10+freethreaded
 fi
 
-uv python pin 3.14.7+freethreaded
+uv python pin 3.14.10+freethreaded
 uv sync --extra build
 
 # =============================================================================
@@ -154,8 +154,9 @@ uv sync --extra build
 # onefile bundle.
 #
 # Status: 3.14.2 was clean, 3.14.3 regressed, and 3.14.7 (verified 2026-08-20 —
-# readelf reports "GNU_STACK ... RW") is clean again. This step is therefore a
-# no-op on the currently pinned interpreter, but it is kept deliberately: it costs
+# readelf reports "GNU_STACK ... RW") is clean again. 3.14.10 (pinned 2026-12-03)
+# has not been readelf-checked yet; the RWE check below will fail the build if it
+# regressed. On a clean interpreter this step is a no-op, but it is kept deliberately: it costs
 # nothing, and the hard RWE check below turns a future upstream regression into a
 # build failure instead of a binary that dies on the user's machine.
 echo -e "\n${YELLOW}[3.5/6] Clearing PT_GNU_STACK on bundled .so files (Issue #217)...${NC}"
@@ -165,7 +166,7 @@ if ! command -v execstack &> /dev/null; then
     exit 1
 fi
 
-PY_BIN="$(uv python find 3.14.7+freethreaded)"
+PY_BIN="$(uv python find 3.14.10+freethreaded)"
 # Inside a uv project, `uv python find` returns the .venv symlink. Resolve to the
 # real interpreter in ~/.local/share/uv/python/... so we patch the source-of-truth
 # libpython that PyInstaller will actually bundle.

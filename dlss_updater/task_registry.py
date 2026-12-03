@@ -51,8 +51,6 @@ def register_task(task: asyncio.Task, name: str = "") -> asyncio.Task:
     Returns:
         The same task (for chaining)
     """
-    global _shutdown_in_progress
-
     with _registry_lock:
         if _shutdown_in_progress:
             logger.warning(f"Task '{name}' created during shutdown - cancelling immediately")

@@ -450,7 +450,6 @@ async def cleanup_nvml() -> None:
 
     Should be called during application shutdown.
     """
-    global _nvml_initialized
 
     def _shutdown():
         global _nvml_initialized

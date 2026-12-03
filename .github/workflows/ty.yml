@@ -1,0 +1,30 @@
+name: ty
+
+on: [push]
+
+permissions:
+  contents: read
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up uv with Python 3.14.10 (free-threaded)
+      uses: astral-sh/setup-uv@v10.4.2
+      with:
+        python-version: "3.14.10+freethreaded"
+        enable-cache: true
+        cache-dependency-glob: "**/uv.lock"
+
+    # ty resolves imports from the project venv, so install the real dependencies
+    # first. ty itself runs through uvx and is not a project dependency.
+    - name: Install dependencies
+      run: uv sync --frozen --extra dev
+
+    # Non-blocking for now: ty 1.1.0 reports ~440 diagnostics on the existing code
+    # (mostly Flet dataclass constructors and dynamically attached attributes).
+    # Drop --exit-zero once that baseline is cleared.
+    - name: Type check with ty
+      run: uvx ty@1.1.0 check --output-format github --exit-zero
