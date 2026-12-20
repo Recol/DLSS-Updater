@@ -683,9 +683,6 @@ class BackupsView(ThemeAwareMixin, ft.Column):
         try:
             start_total = time.perf_counter()
 
-            # Ensure database pool is ready
-            await db_manager.ensure_pool()
-
             self.logger.info("Loading backups from database (grouped by game)...")
 
             # PERFORMANCE: Run all database queries in parallel via HyperParallelLoader

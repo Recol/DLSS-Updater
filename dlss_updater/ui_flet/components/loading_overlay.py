@@ -104,6 +104,21 @@ class ProgressFlushThrottle:
         self._pending_flush = None
 
 
+def _flush_overlay_list(page: ft.Page) -> None:
+    """Send a change to page.overlay without re-diffing the whole page.
+
+    page.overlay is the `controls` list of the page's Overlay control
+    (BasePage._overlay in Flet 1.1.x); page.update(that_control) patches only
+    the overlay layer. Falls back to a full page.update() if the internal
+    control is ever renamed.
+    """
+    overlay_control = getattr(page, "_overlay", None)
+    if isinstance(overlay_control, ft.BaseControl):
+        page.update(overlay_control)
+    else:
+        page.update()
+
+
 class LoadingOverlay(ThemeAwareMixin, ft.Container):
     """
     Full-screen loading overlay with progress indicator
@@ -249,9 +264,9 @@ class LoadingOverlay(ThemeAwareMixin, ft.Container):
             page.overlay.append(self)
         self._is_showing = True
         self._flush_throttle.reset()
-        # Full page update here (once per run, not per tick): it is what
-        # attaches the overlay, after which ticks can update just this subtree.
-        page.update()
+        # Attaching the overlay changes only the page's overlay list, so flush
+        # just that list (once per run), after which ticks update this subtree.
+        _flush_overlay_list(page)
 
     def _on_cancel_click(self, e):
         """Handle Cancel click: fire the callback, reflect the pending state,
@@ -265,8 +280,13 @@ class LoadingOverlay(ThemeAwareMixin, ft.Container):
         self._cancelling = True
         self.cancel_button.disabled = True
         self.status_text.value = "Cancelling…"
-        if self._page_ref:
-            self._page_ref.update()
+        # Only this overlay's subtree changed (button + label). The explicit
+        # update also suppresses the click handler's whole-page auto-update.
+        try:
+            self.update()
+        except RuntimeError:
+            if self._page_ref:
+                self._page_ref.update()
 
     def hide(self, page: ft.Page):
         """Hide the loading overlay by removing from page.overlay"""
@@ -275,9 +295,10 @@ class LoadingOverlay(ThemeAwareMixin, ft.Container):
             page.overlay.remove(self)
         self._is_showing = False
         self._flush_throttle.reset()  # No trailing tick after we're gone
-        # Full page update: removing from page.overlay changes the page's own
-        # overlay list, which a narrow self.update() would not send.
-        page.update()
+        # Removing from page.overlay changes the page's overlay list, which a
+        # narrow self.update() would not send - but neither does it need the
+        # whole page: patch the overlay list alone.
+        _flush_overlay_list(page)
 
     def _flush_progress(self, page: ft.Page | None) -> None:
         """Send the overlay's own subtree, not the whole page."""

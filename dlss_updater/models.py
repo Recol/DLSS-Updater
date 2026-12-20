@@ -70,7 +70,16 @@ _typed_decoder_cache_lock = threading.Lock()
 
 
 def _get_typed_decoder(type_) -> "msgspec.json.Decoder":
-    """Return a cached typed JSON decoder for ``type_`` (created on first use)."""
+    """Return a cached typed JSON decoder for ``type_`` (created on first use).
+
+    Fast path is a lock-free ``dict.get``: single dict reads/writes are atomic
+    on the free-threaded build too, and entries are only ever added, never
+    replaced. The lock is taken only on a miss, so two threads cannot build
+    and publish different decoders for the same type.
+    """
+    decoder = _typed_decoder_cache.get(type_)
+    if decoder is not None:
+        return decoder
     with _typed_decoder_cache_lock:
         decoder = _typed_decoder_cache.get(type_)
         if decoder is None:

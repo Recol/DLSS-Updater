@@ -33,6 +33,21 @@ _normalize_cache: dict = {}
 _session_lock = threading.Lock()
 _http_session: aiohttp.ClientSession | None = None
 
+# Session-level timeout is a STALL guard, not a deadline: no overall total (the
+# app-list download is tens of MB), but a dead connect or a silent socket fails.
+# Every call site still passes its own tight ``total`` for small requests.
+_SESSION_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
+
+
+def _make_connector() -> aiohttp.TCPConnector:
+    """Connection pool for the Steam session (aiohttp 3.14 TCPConnector).
+
+    limit_per_host=16 keeps the cold-start image fan-out from opening an
+    unbounded burst against one CDN host; ttl_dns_cache=300 stops re-resolving
+    the same few CDN/API hosts every 10s (the default) during a long fan-out.
+    """
+    return aiohttp.TCPConnector(limit=64, limit_per_host=16, ttl_dns_cache=300)
+
 
 async def get_http_session() -> aiohttp.ClientSession:
     """Get or create the shared Steam HTTP session.
@@ -51,7 +66,8 @@ async def get_http_session() -> aiohttp.ClientSession:
         # Double-check after acquiring the lock.
         if _http_session is None or _http_session.closed:
             _http_session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=60)
+                connector=_make_connector(),
+                timeout=_SESSION_TIMEOUT,
             )
     return _http_session
 
@@ -68,6 +84,72 @@ async def close_http_session() -> None:
         _http_session = None
     if session and not session.closed:
         await session.close()
+
+
+# Per-steamapps-dir memo for detect_steam_app_id_from_manifest():
+#   str(steamapps_dir) -> (dir st_mtime_ns, {installdir_lower: app_id})
+# Built once per library on a worker thread instead of globbing + parsing every
+# appmanifest for every game (O(games x manifests)). Validated against the
+# directory mtime, which changes whenever Steam adds/removes a manifest; the
+# scanner also clears it at the start of each scan. Lock-guarded for the
+# free-threaded build.
+_manifest_memo: dict[str, tuple[int, dict[str, int]]] = {}
+_manifest_memo_lock = threading.Lock()
+
+
+def clear_manifest_memo() -> None:
+    """Drop every memoized steamapps installdir map (start of a scan)."""
+    with _manifest_memo_lock:
+        _manifest_memo.clear()
+
+
+def _installdir_map_for(steamapps_dir: Path) -> dict[str, int] | None:
+    """Memoized ``{installdir_lower: app_id}`` for ``steamapps_dir`` (sync).
+
+    Returns None when the directory does not exist.
+    """
+    from dlss_updater.vdf_parser import VDFParser
+
+    key = str(steamapps_dir)
+    try:
+        mtime_ns = steamapps_dir.stat().st_mtime_ns
+    except OSError:
+        return None
+
+    with _manifest_memo_lock:
+        cached = _manifest_memo.get(key)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+
+    mapping = VDFParser.build_installdir_map_sync(steamapps_dir)
+    with _manifest_memo_lock:
+        _manifest_memo[key] = (mtime_ns, mapping)
+    return mapping
+
+
+def detect_steam_app_id_from_manifest_sync(game_dir: Path) -> int | None:
+    """Synchronous manifest lookup (run on a worker thread).
+
+    Finds the nearest ``steamapps`` ancestor (max 5 levels up) and matches the
+    game folder name against the memoized installdir map for that library.
+    """
+    current = game_dir
+    steamapps_dir = None
+    for _ in range(5):  # Max 5 levels up
+        current = current.parent
+        if current.name.lower() == 'steamapps':
+            steamapps_dir = current
+            break
+    if steamapps_dir is None:
+        return None
+
+    mapping = _installdir_map_for(steamapps_dir)
+    if not mapping:
+        return None
+    app_id = mapping.get(game_dir.name.lower())
+    if app_id is not None:
+        logger.debug(f"Found Steam app ID {app_id} from appmanifest for {game_dir.name}")
+    return app_id
 
 
 class SteamIntegration:
@@ -122,7 +204,7 @@ class SteamIntegration:
         keys off the DB local_path (a stable {app_id}.webp), which would otherwise
         keep serving the stale header.jpg-derived thumbnails.
 
-        Non-blocking: file ops via asyncio.to_thread(), DB ops via aiosqlite.
+        Non-blocking: file and DB ops run on thread_io worker threads.
 
         Returns True if migration was performed, False if already up-to-date.
         """
@@ -146,7 +228,7 @@ class SteamIntegration:
             lambda: self.image_cache_dir.mkdir(parents=True, exist_ok=True), limiter=thread_io
         )
 
-        # 2. Clear the database table (async via aiosqlite)
+        # 2. Clear the database table (on a worker thread)
         await db_manager.clear_steam_images_cache()
 
         # 3. Update version flag (sync - small INI write, acceptable)
@@ -203,32 +285,41 @@ class SteamIntegration:
             all_apps = []
 
             session = await get_http_session()
-            # Download all category files
-            for url in self.STEAM_APP_LIST_URLS:
+
+            # Download all category files in PARALLEL (independent GitHub raw
+            # files); results are index-keyed so the concatenation order is
+            # unchanged from the old sequential loop.
+            per_url: list[list | None] = [None] * len(self.STEAM_APP_LIST_URLS)
+
+            async def _fetch_list(i: int, url: str) -> None:
+                name = url.split('/')[-1]
                 try:
-                    logger.info(f"Fetching {url.split('/')[-1]}...")
+                    logger.info(f"Fetching {name}...")
                     async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as response:
                         if response.status != 200:
                             logger.warning(f"Failed to download {url}: HTTP {response.status}")
-                            continue
-
+                            return
                         # Read raw bytes and decode with msgspec (GitHub returns text/plain MIME type)
                         content = await response.read()
-                        apps = _json_decoder.decode(content)
-
-                        # GitHub repo format: array of {appid, name, last_modified, price_change_number}
-                        if isinstance(apps, list):
-                            all_apps.extend(apps)
-                            logger.info(f"Downloaded {len(apps)} apps from {url.split('/')[-1]}")
-                        else:
-                            logger.warning(f"Unexpected format from {url}")
-
+                    apps = _json_decoder.decode(content)
+                    # GitHub repo format: array of {appid, name, last_modified, price_change_number}
+                    if isinstance(apps, list):
+                        per_url[i] = apps
+                        logger.info(f"Downloaded {len(apps)} apps from {name}")
+                    else:
+                        logger.warning(f"Unexpected format from {url}")
                 except TimeoutError:
                     logger.warning(f"Timeout downloading {url}")
-                    continue
                 except Exception as e:
                     logger.warning(f"Error downloading {url}: {e}")
-                    continue
+
+            async with anyio.create_task_group() as tg:
+                for i, url in enumerate(self.STEAM_APP_LIST_URLS):
+                    tg.start_soon(_fetch_list, i, url)
+
+            for apps in per_url:
+                if apps:
+                    all_apps.extend(apps)
 
             if not all_apps:
                 logger.error("Failed to download any Steam app data")
@@ -253,9 +344,9 @@ class SteamIntegration:
 
             logger.info(f"Inserting {len(db_apps)} apps into database with FTS5 indexing...")
 
-            # Clear existing data and insert fresh
-            await db_manager.clear_steam_apps()
-            count = await db_manager.upsert_steam_apps(db_apps)
+            # Atomic clear + insert + FTS rebuild in one transaction (a reader
+            # never sees an empty table mid-refresh).
+            count = await db_manager.replace_steam_apps(db_apps)
 
             # Save to local cache file for timestamp tracking (smaller subset)
             cache_data = msgspec.json.encode(all_apps)
@@ -376,51 +467,14 @@ class SteamIntegration:
             Steam app ID if found, None otherwise
         """
         try:
-            # Navigate up to find steamapps directory
-            current = game_dir
-            steamapps_dir = None
-
-            for _ in range(5):  # Max 5 levels up
-                current = current.parent
-                if current.name.lower() == 'steamapps':
-                    steamapps_dir = current
-                    break
-
-            if not steamapps_dir or not steamapps_dir.exists():
-                return None
-
-            # Get game folder name for comparison
-            game_folder_name = game_dir.name.lower()
-
-            # Shared VDF/ACF parser (async, error-tolerant) instead of a bespoke
-            # read_text + regex; parse_appmanifest returns None on any parse error.
-            from dlss_updater.vdf_parser import VDFParser
-
-            # Search appmanifest files
-            for manifest_file in steamapps_dir.glob("appmanifest_*.acf"):
-                try:
-                    manifest_data = await VDFParser.parse_appmanifest(manifest_file)
-                    if not manifest_data:
-                        continue
-
-                    install_dir = (manifest_data.get('installdir') or '').lower()
-                    if install_dir and install_dir == game_folder_name:
-                        # Extract app ID from filename: appmanifest_271590.acf -> 271590
-                        app_id = int(manifest_file.stem.split('_')[1])
-                        logger.info(f"Found Steam app ID {app_id} from appmanifest for {game_dir.name}")
-                        return app_id
-
-                except Exception as e:
-                    logger.debug(f"Error parsing {manifest_file}: {e}")
-                    continue
-
-            return None
-
+            return await anyio.to_thread.run_sync(
+                detect_steam_app_id_from_manifest_sync, Path(game_dir), limiter=thread_io
+            )
         except Exception as e:
             logger.error(f"Error detecting Steam app ID from manifest for {game_dir}: {e}", exc_info=True)
             return None
 
-    async def fetch_steam_header_image(self, app_id: int) -> Path | None:
+    async def fetch_steam_header_image(self, app_id: int, *, cache_checked: bool = False) -> Path | None:
         """
         Fetch Steam game hero banner and save as optimized WebP thumbnail.
 
@@ -430,34 +484,37 @@ class SteamIntegration:
         the appdetails ``header_image`` field, since older/smaller titles do not
         ship a library_hero asset.
 
-        Fetch order (each URL 404s through to the next, never fatal):
+        Fetch order (never fatal):
         1. library_hero.jpg on CDN_PRIMARY
-        2. library_hero.jpg on CDN_FALLBACK
+        2. library_hero.jpg on CDN_FALLBACK - only if (1) timed out, hit a
+           connection error or a 5xx; a 404 is authoritative (same objects)
         3. header.jpg on CDN_PRIMARY
-        4. header.jpg on CDN_FALLBACK
+        4. header.jpg on CDN_FALLBACK - same rule as (2)
         5. appdetails API ``header_image`` (hash-based URL, header-sized art)
 
         Fully async/non-blocking:
         - Network requests via aiohttp
-        - Image processing via asyncio.to_thread() (Pillow)
-        - File I/O via aiofiles
-        - Database ops via aiosqlite
+        - Image decode, resize and WebP write on a worker thread (Pillow)
+        - Database ops on thread_io worker threads
 
         Args:
             app_id: Steam app ID
+            cache_checked: True when the caller already confirmed there is no
+                usable cached thumbnail (queue_image_downloads batches that
+                lookup), so the per-app cache query is skipped.
 
         Returns:
             Path to cached WebP thumbnail file, or None if failed
         """
         try:
-            # Check if already cached (async DB query)
-            cached_path = await db_manager.get_cached_image_path(app_id)
-            if cached_path:
-                cache_file = Path(cached_path)
-                # File exists check is fast enough to not need async
-                if cache_file.exists():
-                    logger.debug(f"Using cached image for app {app_id}")
-                    return cache_file
+            if not cache_checked:
+                # Check if already cached (async DB query)
+                cached_path = await db_manager.get_cached_image_path(app_id)
+                if cached_path:
+                    cache_file = Path(cached_path)
+                    if await anyio.to_thread.run_sync(cache_file.exists, limiter=thread_io):
+                        logger.debug(f"Using cached image for app {app_id}")
+                        return cache_file
 
             # Check if previously failed - skip immediately (async DB query)
             if await db_manager.is_image_fetch_failed(app_id):
@@ -480,36 +537,51 @@ class SteamIntegration:
                     return cache_file
 
                 # Prefer library_hero (full-bleed banner), then fall back to the
-                # legacy header asset. Both CDN mirrors are tried for each asset;
-                # a 404 simply falls through to the next URL.
-                urls = [
-                    f"{self.CDN_PRIMARY}/{app_id}/library_hero.jpg",
-                    f"{self.CDN_FALLBACK}/{app_id}/library_hero.jpg",
-                    f"{self.CDN_PRIMARY}/{app_id}/header.jpg",
-                    f"{self.CDN_FALLBACK}/{app_id}/header.jpg",
-                ]
+                # legacy header asset. The Akamai mirror serves the same objects
+                # as the Cloudflare one, so it is only worth asking when the
+                # primary failed TRANSIENTLY (timeout / connection error / 5xx).
+                # A 404 from the primary is authoritative: skip the mirror.
+                assets = ("library_hero.jpg", "header.jpg")
 
                 # Shared session (connection reuse across the whole image fan-out).
                 session = await get_http_session()
-                for url in urls:
+
+                async def _try(url: str) -> tuple[bytes | None, bool]:
+                    """(data, transient_failure) for one CDN URL."""
                     try:
                         async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as response:
                             if response.status == 200:
-                                raw_data = await response.read()
-                                await _persist(raw_data)
-                                logger.info(f"Fetched and cached hero thumbnail for Steam app {app_id} from {url}")
-                                return cache_file
-
-                            elif response.status == 404:
+                                return await response.read(), False
+                            if response.status == 404:
                                 logger.debug(f"Image not found (404) for app {app_id} at {url}")
-                                continue
-
+                                return None, False
+                            return None, response.status >= 500
                     except TimeoutError:
                         logger.debug(f"Timeout fetching image from {url}")
-                        continue
+                        return None, True
+                    except aiohttp.ClientError as e:
+                        logger.debug(f"Error fetching from {url}: {e}")
+                        return None, True
                     except Exception as e:
                         logger.debug(f"Error fetching from {url}: {e}")
-                        continue
+                        return None, False
+
+                for asset in assets:
+                    for base in (self.CDN_PRIMARY, self.CDN_FALLBACK):
+                        url = f"{base}/{app_id}/{asset}"
+                        raw_data, transient = await _try(url)
+                        if raw_data is not None:
+                            try:
+                                await _persist(raw_data)
+                            except Exception as e:
+                                # Undecodable/corrupt image: same as before, move on
+                                # to the next asset rather than failing the app.
+                                logger.debug(f"Error saving image from {url}: {e}")
+                                break
+                            logger.info(f"Fetched and cached hero thumbnail for Steam app {app_id} from {url}")
+                            return cache_file
+                        if not transient:
+                            break  # authoritative miss: the mirror has the same objects
 
                 # CDN URLs failed — newer games use hash-based URLs that
                 # can only be discovered via the appdetails API. This field is
@@ -553,9 +625,28 @@ class SteamIntegration:
         app_ids = list(app_ids)
         results: list = [None] * len(app_ids)
 
+        # One batched cache query (+ one thread hop for the file checks) instead
+        # of a DB round trip per app. Failed-fetch markers are still checked per
+        # app inside fetch_steam_header_image (no batch DB method for those).
+        cached_ok: dict[int, Path] = {}
+        try:
+            cached_paths = await db_manager.batch_get_cached_image_paths(app_ids)
+
+            def _existing() -> dict[int, Path]:
+                return {aid: Path(p) for aid, p in cached_paths.items() if p and Path(p).exists()}
+
+            cached_ok = await anyio.to_thread.run_sync(_existing, limiter=thread_io)
+            batch_checked = True
+        except Exception as e:
+            logger.debug(f"Batch image cache lookup failed, falling back per app: {e}")
+            batch_checked = False
+
         async def _fetch(i, app_id):
             try:
-                results[i] = await self.fetch_steam_header_image(app_id)
+                if app_id in cached_ok:
+                    results[i] = cached_ok[app_id]
+                    return
+                results[i] = await self.fetch_steam_header_image(app_id, cache_checked=batch_checked)
             except Exception as e:
                 results[i] = e
 

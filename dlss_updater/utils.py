@@ -19,7 +19,7 @@ logger = setup_logger()
 # Per-directory probe cache for find_game_root()'s generic fallback.
 #
 # The generic branch walks up to max_depth levels, and at each level probes the
-# directory with a glob("*.exe") plus several exists() calls. During a scan the
+# directory (one scandir answers the .exe + subdir probes). During a scan the
 # same directories are probed repeatedly (many DLLs share ancestor dirs), so the
 # indicator count is memoized per directory. Lock-guarded + FIFO-bounded to stay
 # correct and memory-stable on the free-threaded (GIL-disabled) build — the same
@@ -27,6 +27,7 @@ logger = setup_logger()
 _game_root_probe_cache: dict = {}
 _game_root_probe_cache_lock = threading.Lock()
 _GAME_ROOT_PROBE_CACHE_MAX = 512
+_CASE_INSENSITIVE_FS = os.name == "nt"
 
 
 def _game_root_indicator_count(current: Path) -> int:
@@ -43,11 +44,29 @@ def _game_root_indicator_count(current: Path) -> int:
     if cached is not None:
         return cached
 
-    has_exe = any(current.glob("*.exe"))
-    has_bin = (current / "bin").exists() or (current / "Binaries").exists()
-    has_engine = (current / "engine").exists() or (current / "Engine").exists()
-    has_data = (current / "data").exists() or (current / "Data").exists()
-    has_content = (current / "Content").exists()
+    # ONE directory listing answers every probe (was a glob("*.exe") plus up to
+    # seven exists() calls). Name matching follows the filesystem's case rules
+    # like the old glob/exists did: case-insensitive on Windows, exact on Linux.
+    try:
+        with os.scandir(current) as entries:
+            names = [entry.name for entry in entries]
+    except OSError:
+        names = []
+
+    if _CASE_INSENSITIVE_FS:
+        names_set = {n.lower() for n in names}
+        has_exe = any(n.endswith(".exe") for n in names_set)
+        has_bin = "bin" in names_set or "binaries" in names_set
+        has_engine = "engine" in names_set
+        has_data = "data" in names_set
+        has_content = "content" in names_set
+    else:
+        names_set = set(names)
+        has_exe = any(n.endswith(".exe") for n in names)
+        has_bin = "bin" in names_set or "Binaries" in names_set
+        has_engine = "engine" in names_set or "Engine" in names_set
+        has_data = "data" in names_set or "Data" in names_set
+        has_content = "Content" in names_set
 
     count = sum([has_exe, has_bin, has_engine, has_data, has_content])
 

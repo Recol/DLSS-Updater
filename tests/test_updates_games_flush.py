@@ -200,6 +200,7 @@ def _progressive_view(attached: bool):
         logger=SimpleNamespace(debug=lambda *a, **k: None, error=lambda *a, **k: None),
     )
     view._apply_visibility = lambda: 0
+    setattr(view, "_card_passes_filters", lambda card: True)
     view._refresh_filters_and_counts = lambda: None
     return view
 
@@ -267,11 +268,20 @@ class _BadgeCard:
         self.update_kwargs.append(update)
 
 
-def _badge_view(monkeypatch, attached: bool = True):
-    async def refresh(gid):
-        return ["dll"]
+def _badge_view(monkeypatch, attached: bool = True, dlls_by_id=None):
+    batch_calls: list[list[int]] = []
 
-    monkeypatch.setattr(games_view_module.db_manager, "refresh_dll_versions_for_game", refresh)
+    def batch_refresh(ids):
+        batch_calls.append(list(ids))
+        if dlls_by_id is not None:
+            return dlls_by_id
+        return {gid: ["dll"] for gid in ids}
+
+    # raising=False: the batch method is built by the database stream.
+    monkeypatch.setattr(
+        games_view_module.db_manager, "batch_refresh_dll_versions_sync", batch_refresh,
+        raising=False,
+    )
     monkeypatch.setattr(
         games_view_module.db_manager, "batch_get_backups_grouped_sync", lambda ids: {}
     )
@@ -281,6 +291,7 @@ def _badge_view(monkeypatch, attached: bool = True):
         logger=SimpleNamespace(info=lambda *a: None, warning=lambda *a, **k: None),
     )
     view._update_filter_chip_counts = lambda: None
+    view.batch_calls = batch_calls  # ty: ignore[missing-attribute]
     return view
 
 
@@ -299,6 +310,26 @@ async def test_refresh_all_badges_flushes_once_not_per_card(
     assert view.updates == expected_updates
     for card in view.game_cards.values():
         assert card.update_kwargs == [False, False]
+    # One batched filesystem refresh for every card, not one call per game.
+    assert view.batch_calls == [[1, 2]]
+
+
+@pytest.mark.anyio
+async def test_refresh_all_badges_skips_unchanged_cards(monkeypatch):
+    from dlss_updater.models import GameDLL
+
+    dll = GameDLL(id=1, game_id=1, dll_type="DLSS", dll_filename="nvngx_dlss.dll",
+                  dll_path="C:/g/nvngx_dlss.dll", current_version="310.1.0.0")
+    view = _badge_view(monkeypatch, dlls_by_id={1: [dll], 2: [dll]})
+    unchanged, changed = view.game_cards[1], view.game_cards[2]
+    unchanged.dlls, unchanged.backup_groups = [dll], {}
+    changed.dlls, changed.backup_groups = [], {}
+
+    await GamesView.refresh_all_badges(view, flush=True)
+
+    assert unchanged.update_kwargs == []
+    assert changed.update_kwargs == [False]  # DLLs changed; backups did not
+    assert view.updates == 1
 
 
 def test_update_progress_updates_only_the_two_texts():

@@ -2,8 +2,7 @@
 Image optimization utilities for thumbnail generation.
 
 All operations are async/non-blocking using anyio.to_thread.run_sync() (bounded
-by the shared thread_cpu CapacityLimiter) for CPU-bound Pillow operations and
-aiofiles for file I/O.
+by the shared thread_cpu CapacityLimiter) for the Pillow work and the file write.
 
 This module is optimized for Python 3.14 free-threaded builds where the GIL
 is disabled, allowing true parallel execution of thumbnail processing.
@@ -12,7 +11,6 @@ import io
 from pathlib import Path
 
 import anyio
-import aiofiles
 from PIL import Image
 
 from .logger import setup_logger
@@ -57,31 +55,59 @@ async def save_thumbnail(image_data: bytes, output_path: Path) -> None:
     """
     Create and save WebP thumbnail to disk.
 
-    Non-blocking:
-    - CPU work (Pillow) runs via asyncio.to_thread()
-    - File I/O uses aiofiles for async writes
+    Non-blocking: decode, resize, encode AND the file write all happen in one
+    bounded worker-thread hop (no separate async file I/O round trips).
 
     Args:
         image_data: Raw image bytes (JPEG from Steam CDN)
         output_path: Path to save the WebP thumbnail
     """
-    thumb_data = await create_thumbnail(image_data)
-    async with aiofiles.open(output_path, 'wb') as f:
-        await f.write(thumb_data)
-    logger.debug(f"Saved thumbnail: {output_path} ({len(thumb_data)} bytes)")
+    size = await anyio.to_thread.run_sync(
+        _save_thumbnail_sync, image_data, output_path, limiter=thread_cpu
+    )
+    logger.debug(f"Saved thumbnail: {output_path} ({size} bytes)")
+
+
+def _save_thumbnail_sync(image_data: bytes, output_path: Path) -> int:
+    """Process and write a thumbnail (worker thread). Returns bytes written."""
+    thumb_data = _process_thumbnail_sync(image_data)
+    with open(output_path, "wb") as f:
+        f.write(thumb_data)
+    return len(thumb_data)
+
+
+def _target_size(width: int, height: int) -> tuple[int, int] | None:
+    """Downscaled size (shorter side = MIN_DIMENSION), or None to keep as is."""
+    if width > height:
+        # Landscape image (Steam library_hero ~3840x1240 or header 460x215)
+        # Scale by height to ensure cover works
+        scale = MIN_DIMENSION / height
+    else:
+        # Portrait or square image - scale by width
+        scale = MIN_DIMENSION / width
+    # Only downscale, never upscale
+    if scale >= 1.0:
+        return None
+    return int(width * scale), int(height * scale)
 
 
 def _process_thumbnail_sync(image_data: bytes) -> bytes:
     """
     Synchronous thumbnail processing (runs in thread pool).
 
-    This function is designed to be called via asyncio.to_thread() to avoid
-    blocking the event loop. Pillow 12.0+ releases the GIL during image
+    This function is designed to be called via anyio.to_thread.run_sync() to
+    avoid blocking the event loop. Pillow 12.0+ releases the GIL during image
     operations, enabling true parallelism on free-threaded Python.
 
     For landscape Steam art (library_hero ~3840x1240, or header.jpg 460x215),
     we resize so the shorter dimension (height) is at most MIN_DIMENSION pixels
     (downscale only). This keeps the full-bleed hero card sharp under BoxFit.COVER.
+
+    JPEGs are decoded at reduced scale with ``draft()`` (libjpeg's DCT scaling,
+    1/2, 1/4 or 1/8 - never below the target size), so a 3840x1240 hero is
+    decoded at 1920x620 instead of full size: ~4x fewer pixels to decode,
+    convert and filter. The final size is computed from the ORIGINAL dimensions,
+    so the output is exactly the size it was before.
 
     Args:
         image_data: Raw image bytes
@@ -90,6 +116,13 @@ def _process_thumbnail_sync(image_data: bytes) -> bytes:
         WebP thumbnail bytes
     """
     with Image.open(io.BytesIO(image_data)) as img:
+        target = _target_size(*img.size)
+
+        # Must happen before anything loads pixel data (draft is a no-op after
+        # load). JPEG/MPO only; draft keeps the decoded size >= the request.
+        if target is not None and img.format in ("JPEG", "MPO"):
+            img.draft("RGB", target)
+
         # Convert to RGB if necessary (WebP doesn't support all color modes)
         # Steam headers are typically RGB JPEG, but handle edge cases
         if img.mode in ('RGBA', 'P', 'LA', 'PA'):
@@ -107,22 +140,11 @@ def _process_thumbnail_sync(image_data: bytes) -> bytes:
         elif img.mode != 'RGB':
             img = img.convert('RGB')
 
-        # Calculate new size: scale so the SHORTER dimension = MIN_DIMENSION
-        # This ensures ImageFit.COVER has enough pixels to work with
-        width, height = img.size
-        if width > height:
-            # Landscape image (Steam library_hero ~3840x1240 or header 460x215)
-            # Scale by height to ensure cover works
-            scale = MIN_DIMENSION / height
-        else:
-            # Portrait or square image - scale by width
-            scale = MIN_DIMENSION / width
-
-        # Only downscale, never upscale
-        if scale < 1.0:
-            new_width = int(width * scale)
-            new_height = int(height * scale)
-            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+        if target is not None and img.size != target:
+            # reducing_gap=2.0 (thumbnail()'s default) pre-shrinks large
+            # non-JPEG sources by an integer factor first; for drafted JPEGs
+            # the remaining ratio is < 2, so it is a plain LANCZOS resize.
+            img = img.resize(target, Image.Resampling.LANCZOS, reducing_gap=2.0)
 
         # Save as WebP with quality 80 and method 4 (balanced speed/compression)
         buffer = io.BytesIO()

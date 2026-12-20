@@ -5,7 +5,8 @@ PERFORMANCE NOTES:
 - Uses GridView with virtualization (only visible cards are rendered)
 - Progressive loading: first batch shown immediately, rest created in background
 - Parallel data loading via HyperParallelLoader (anyio worker threads) for DLLs and backups
-- ImageLoadCoordinator batches page.update() calls for images (~5x faster)
+- Uncached artwork goes through ONE fetch queue; arrivals are flushed together in a
+  debounced, narrow page.update(*image_containers) (never a whole-view update)
 - Search filtering via visibility toggles (no grid rebuild)
 """
 
@@ -37,7 +38,10 @@ from dlss_updater.task_registry import register_task
 # PERFORMANCE: Progressive loading constants
 # First batch shows immediately, rest loads in background
 GAMES_INITIAL_BATCH_SIZE = 16  # Visible cards on typical screen
-GAMES_BACKGROUND_BATCH_SIZE = 24  # Cards per background batch
+GAMES_BACKGROUND_BATCH_SIZE = 24  # First background batch; each later one doubles
+GAMES_BACKGROUND_BATCH_MAX = 192  # Cap on the doubling (one flush per batch)
+IMAGE_FLUSH_DEBOUNCE_S = 0.1  # Coalesce image arrivals into one narrow update
+CARD_ANIMATION_COUNT = 12  # First-load fade-in: cards of the visible tab only
 # GameCard theme repaints wake within a few ms of each other (same cascade
 # tier); this window lets them all join one GamesView flush.
 CARD_THEME_FLUSH_DEBOUNCE_S = 0.016
@@ -310,141 +314,24 @@ if TYPE_CHECKING:
     from dlss_updater.ui_flet.components.game_card import GameCard
 
 
-class ImageLoadCoordinator:
-    """
-    Batches image loading UI updates to minimize page.update() calls.
+def _dll_signature(dlls) -> tuple | None:
+    """Cheap identity of a card's DLL list, for skipping no-op badge refreshes."""
+    if dlls is None:
+        return None
+    return tuple(sorted(
+        (getattr(d, "dll_path", "") or "", getattr(d, "dll_filename", "") or "", getattr(d, "current_version", None) or "")
+        for d in dlls
+    ))
 
-    Flet 0.80.4's single-threaded UI model serializes updates, so calling
-    page.update() 11 times takes 11x as long. This coordinator collects
-    pending updates and flushes them in a single batch.
 
-    Performance improvement: ~5x faster (1.9s -> 350-400ms for 11 images)
-    """
-
-    def __init__(self, page: ft.Page, logger=None, view_ref: ft.Control | None = None):
-        self._page_ref = page
-        self._view_ref = view_ref  # View to update instead of the whole page (narrower target)
-        self._logger = logger
-        self._pending_cards: list[tuple['GameCard', str]] = []
-        self._batch_task: asyncio.Task | None = None
-        self._lock = anyio.Lock()
-        self._debounce_ms = 50  # Wait 50ms for more cards to complete
-        self._max_batch_size = 20  # Cap batch size to prevent memory issues
-
-    async def schedule_image_update(self, card: 'GameCard', image_path: str):
-        """Schedule a card's image to be updated in the next batch."""
-        async with self._lock:
-            self._pending_cards.append((card, image_path))
-
-            # Start debounce timer if not already running
-            if self._batch_task is None or self._batch_task.done():
-                self._batch_task = asyncio.create_task(self._flush_batch())
-
-            # If we hit max batch size, flush immediately
-            if len(self._pending_cards) >= self._max_batch_size:
-                if self._batch_task and not self._batch_task.done():
-                    self._batch_task.cancel()
-                self._batch_task = asyncio.create_task(self._flush_batch_immediate())
-
-    async def _flush_batch(self):
-        """Flush all pending image updates with minimal page.update() calls after debounce."""
-        # Debounce: wait for more cards to complete
-        await anyio.sleep(self._debounce_ms / 1000)
-        await self._flush_batch_immediate()
-
-    async def _flush_batch_immediate(self):
-        """Flush batch immediately without debounce delay.
-
-        Runs in a background task, where Flet never auto-updates, so the two
-        explicit updates below are the only flushes. Both are skipped while
-        the owning view is detached: the property changes stay on the Python
-        objects and go out with the view's full re-add on its next attach.
-        """
-        import time
-
-        async with self._lock:
-            if not self._pending_cards:
-                return
-
-            cards_to_update = self._pending_cards.copy()
-            self._pending_cards.clear()
-
-        start_total = time.perf_counter()
-        if self._logger:
-            self._logger.debug(f"[ImageLoadCoordinator] Flushing batch of {len(cards_to_update)} images")
-
-        def _flush() -> bool:
-            """One update of the view (or page). False if skipped or failed."""
-            if self._view_ref is not None and not is_view_attached(self._view_ref):
-                return False
-            update_target = self._view_ref or self._page_ref
-            if update_target:
-                update_target.update()
-            return True
-
-        # Phase 1: Setup all images (opacity=0) - no UI update yet
-        start_setup = time.perf_counter()
-        for card, image_path in cards_to_update:
-            try:
-                card.image_container.opacity = 0
-                card.image_container.animate_opacity = ft.Animation(300, ft.AnimationCurve.EASE_IN)
-                card.set_image(image_path)
-            except Exception as e:
-                if self._logger:
-                    self._logger.debug(f"[ImageLoadCoordinator] Error setting up image for card: {e}")
-        setup_ms = (time.perf_counter() - start_setup) * 1000
-
-        # SINGLE update to attach all controls to render tree.
-        # view_ref.update() serializes only the GamesView subtree (GamesView
-        # is NOT isolated; this is just a narrower target than the page).
-        start_update1 = time.perf_counter()
-        try:
-            attached = _flush()
-        except Exception as e:
-            if self._logger:
-                self._logger.debug(f"[ImageLoadCoordinator] Error during first update(): {e}")
-            return
-        update1_ms = (time.perf_counter() - start_update1) * 1000
-
-        if not attached:
-            # Detached: no fade to animate. Land the final state directly;
-            # the next attach serializes it.
-            for card, _ in cards_to_update:
-                try:
-                    card.image_container.opacity = 1
-                    card._image_loaded = True
-                except Exception:
-                    pass
-            return
-
-        # Brief delay for render tree attachment (30ms)
-        await anyio.sleep(0.03)
-
-        # Phase 2: Trigger all fade-in animations simultaneously
-        start_anim = time.perf_counter()
-        for card, _ in cards_to_update:
-            try:
-                card.image_container.opacity = 1
-                card._image_loaded = True
-            except Exception:
-                pass  # Card may have been disposed
-        anim_ms = (time.perf_counter() - start_anim) * 1000
-
-        # SINGLE update to trigger all animations together
-        start_update2 = time.perf_counter()
-        try:
-            _flush()
-        except Exception as e:
-            if self._logger:
-                self._logger.debug(f"[ImageLoadCoordinator] Error during animation update(): {e}")
-        update2_ms = (time.perf_counter() - start_update2) * 1000
-
-        total_ms = (time.perf_counter() - start_total) * 1000
-        if self._logger:
-            self._logger.debug(
-                f"[ImageLoadCoordinator] Batch complete - {len(cards_to_update)} images "
-                f"(setup={setup_ms:.1f}ms, update1={update1_ms:.1f}ms, anim={anim_ms:.1f}ms, update2={update2_ms:.1f}ms, total={total_ms:.1f}ms)"
-            )
+def _backup_signature(groups) -> tuple | None:
+    """Cheap identity of a card's backup groups (type -> backup ids)."""
+    if groups is None:
+        return None
+    return tuple(sorted(
+        (dll_type, tuple(sorted(getattr(b, "id", 0) for b in backups)))
+        for dll_type, backups in groups.items()
+    ))
 
 
 class GamesView(ThemeAwareMixin, ft.Column):
@@ -501,6 +388,18 @@ class GamesView(ThemeAwareMixin, ft.Column):
 
         # Game card tracking for single-game updates
         self.game_cards: dict[int, GameCard] = {}  # game_id -> GameCard
+        # Uncached-artwork pipeline: one worker drains _image_queue; cards
+        # whose artwork arrived wait in _pending_image_cards for one debounced
+        # narrow flush (see _enqueue_image_fetch / _flush_image_updates).
+        self._image_queue: list[GameCard] = []
+        self._pending_card_animation: list[GameCard] = []
+        self._image_worker_task: asyncio.Task | None = None
+        self._pending_image_cards: list[GameCard] = []
+        self._image_flush_task: asyncio.Task | None = None
+        # Lowercased display names for search suggestions, rebuilt lazily
+        # whenever game_cards changes size (see _get_search_suggestions).
+        self._suggestion_names: list[tuple[str, str]] = []
+        self._suggestion_names_size = -1
         self.game_card_containers: dict[int, ft.Container] = {}  # game_id -> container wrapper
         self.update_coordinator: AsyncUpdateCoordinator | None = None
 
@@ -1914,23 +1813,20 @@ class GamesView(ThemeAwareMixin, ft.Column):
         # PERFORMANCE: Skip full reload if already loaded (fast tab switching)
         # Only rebuild on explicit refresh (force=True) or first load
         if self._games_loaded and not force:
-            self.logger.debug("Games already loaded - animating cards on tab switch")
-            # Ensure the view is visible
-            self.tabs_container.visible = True
-            self.empty_state.visible = False
-            self.loading_indicator.visible = False
-
-            # Animate cards progressively on tab switch for better UX
-            visible_cards = list(self.game_cards.values())[:GAMES_INITIAL_BATCH_SIZE]
-            if visible_cards:
-                # Reset opacity for animation (ignored cards stay dimmed, not hidden)
-                for card in visible_cards:
-                    card.opacity = 0 if not card.is_ignored else 0.5
-                self.update()
-                # Trigger staggered fade-in
-                anim_task = asyncio.create_task(self._animate_cards_in(visible_cards))
-                register_task(anim_task, "animate_cards_tab_switch")
-            else:
+            # Return visit: the nav controller's attach already shipped the
+            # whole view with its current state, so there is nothing to
+            # animate or re-send. Only flush if the shell flags were actually
+            # off (they normally are not), and then once. The staggered
+            # fade-in is a first-load effect only: replaying it cost ~5 extra
+            # whole-view walks per visit.
+            if (
+                not self.tabs_container.visible
+                or self.empty_state.visible
+                or self.loading_indicator.visible
+            ):
+                self.tabs_container.visible = True
+                self.empty_state.visible = False
+                self.loading_indicator.visible = False
                 self.update()
             return
 
@@ -1941,9 +1837,6 @@ class GamesView(ThemeAwareMixin, ft.Column):
         self.update()
 
         try:
-            # Ensure database pool is ready
-            await db_manager.ensure_pool()
-
             self.logger.info("Loading games from database...")
 
             # Get all games grouped by launcher (without merging duplicates)
@@ -2002,6 +1895,10 @@ class GamesView(ThemeAwareMixin, ft.Column):
         finally:
             self.is_loading = False
             self.update()
+            animated, self._pending_card_animation = self._pending_card_animation, []
+            if animated:
+                anim_task = asyncio.create_task(self._animate_cards_in(animated))
+                register_task(anim_task, "animate_all_cards")
 
     async def _build_launcher_tabs(self):
         """Build tabs for each launcher with games (Flet 0.80.4 TabBar/TabBarView pattern)
@@ -2021,6 +1918,10 @@ class GamesView(ThemeAwareMixin, ft.Column):
         self.game_cards.clear()
         self.game_card_containers.clear()
         self._grids_by_launcher = {}
+        # Artwork queued for the previous build's cards is no longer wanted.
+        self._image_queue.clear()
+        self._pending_image_cards.clear()
+        self._suggestion_names_size = -1
 
         # Drop the bulk selection with the cards it referred to: a rebuild
         # follows a rescan or a database delete, after which the retained ids
@@ -2282,15 +2183,28 @@ class GamesView(ThemeAwareMixin, ft.Column):
         self._refresh_filters_and_counts()
 
         # ========== PHASE 6: Background tasks ==========
-        # Trigger staggered fade-in animation for initial cards
-        anim_task = asyncio.create_task(self._animate_cards_in(all_cards_for_animation))
-        register_task(anim_task, "animate_all_cards")
+        # Staggered fade-in for the cards actually on screen: the first
+        # CARD_ANIMATION_COUNT filter-passing cards of the selected tab, in
+        # its (sorted) grid order. Every other initial card is put at its
+        # resting opacity now, so it lands with the first paint instead of
+        # waiting for the animation's final pass.
+        selected_grid = tab_contents[0] if tab_contents else None
+        animated = [
+            c for c in (selected_grid.controls if selected_grid is not None else [])
+            if isinstance(c, GameCard) and c.visible
+        ][:CARD_ANIMATION_COUNT]
+        animated_ids = {id(c) for c in animated}
+        for card in all_cards_for_animation:
+            if id(card) not in animated_ids:
+                card.opacity = 0.5 if card.is_ignored else 1
+        # Started by load_games() right after its first paint: the narrow
+        # per-card patches must target cards the client already has.
+        self._pending_card_animation = animated
 
-        # Load uncached images in background
-        uncached_cards = [c for c in all_cards_for_animation if not c._image_loaded and c.game.effective_steam_app_id]
-        if uncached_cards:
-            img_task = asyncio.create_task(self._load_uncached_images(uncached_cards))
-            register_task(img_task, "load_uncached_images")
+        # Load uncached images in background (single shared queue)
+        self._enqueue_image_fetch(
+            [c for c in all_cards_for_animation if not c._image_loaded and c.game.effective_steam_app_id]
+        )
 
         # Load remaining cards progressively in background
         if remaining_to_create:
@@ -2305,11 +2219,59 @@ class GamesView(ThemeAwareMixin, ft.Column):
         total_ms = (time.perf_counter() - start_total) * 1000
         self.logger.info(f"[PERF] _build_launcher_tabs total: {total_ms:.1f}ms ({initial_card_count} initial, {len(remaining_to_create)} queued)")
 
-    async def _load_uncached_images(self, cards: list['GameCard']):
-        """Load images for cards without cached paths using concurrent async I/O.
+    def _enqueue_image_fetch(self, cards: list['GameCard']) -> None:
+        """Queue cards for artwork download on the view's single image worker.
 
-        Uses an anyio task group (gated by io_heavy) for parallel HTTP requests (I/O-bound).
-        Single page.update() after all images are fetched and applied.
+        Progressive loading used to spawn one fetch task per background batch,
+        each ending in its own whole-view update. Now every caller feeds one
+        queue; the worker drains it and arrivals are flushed together.
+        """
+        if not cards:
+            return
+        self._image_queue.extend(cards)
+        task = self._image_worker_task
+        if task is None or task.done():
+            self._image_worker_task = asyncio.create_task(self._drain_image_queue())
+            register_task(self._image_worker_task, "load_uncached_images")
+
+    async def _drain_image_queue(self) -> None:
+        while self._image_queue:
+            cards, self._image_queue = self._image_queue, []
+            await self._load_uncached_images(cards)
+        # Anything still waiting for the debounce goes out now.
+        self._flush_image_updates()
+
+    def _schedule_image_flush(self) -> None:
+        task = self._image_flush_task
+        if task is not None and not task.done():
+            return  # A flush is already pending; this arrival joins it
+        self._image_flush_task = asyncio.create_task(self._debounced_image_flush())
+
+    async def _debounced_image_flush(self) -> None:
+        await anyio.sleep(IMAGE_FLUSH_DEBOUNCE_S)
+        self._flush_image_updates()
+
+    def _flush_image_updates(self) -> None:
+        """Patch ONLY the artwork hosts of cards whose image arrived.
+
+        page.update(*controls) diffs just those subtrees, so an image arrival
+        no longer re-walks the whole view. Skipped while detached: the images
+        are already set on the cards and go out with the view's re-add on
+        attach (a detached update would ship a patch the client drops).
+        """
+        cards, self._pending_image_cards = self._pending_image_cards, []
+        if not cards or not is_view_attached(self):
+            return
+        try:
+            self._page_ref.update(*(c.image_container for c in cards))
+        except Exception as e:
+            self.logger.debug(f"Image flush failed: {e}")
+
+    async def _load_uncached_images(self, cards: list['GameCard']):
+        """Fetch artwork for cards without a cached path (concurrent async I/O).
+
+        Uses an anyio task group (gated by io_heavy) for parallel HTTP requests.
+        Each arrival is applied immediately and joins a debounced narrow flush.
         """
         from dlss_updater.steam_integration import fetch_steam_image
 
@@ -2319,49 +2281,40 @@ class GamesView(ThemeAwareMixin, ft.Column):
             # Collect unique app_ids to fetch (avoid duplicate requests)
             app_id_to_cards: dict[int, list[GameCard]] = {}
             for card in cards:
+                if card._image_loaded:
+                    continue
                 app_id = card.game.effective_steam_app_id
                 if app_id:
-                    if app_id not in app_id_to_cards:
-                        app_id_to_cards[app_id] = []
-                    app_id_to_cards[app_id].append(card)
+                    app_id_to_cards.setdefault(app_id, []).append(card)
 
             if not app_id_to_cards:
                 return
 
-            # Fetch each unique app_id concurrently via an anyio task group.
+            cards_updated = 0
+
             # HTTP concurrency is gated app-wide by io_heavy; the binding ceiling
             # remains steam_integration's internal per-download semaphore
             # (IMAGE_SEMAPHORE), which io_heavy sits above.
-            app_ids = list(app_id_to_cards.keys())
-            fetched_paths: dict[int, str | None] = {}
-
             async def fetch_with_id(app_id: int) -> None:
-                """Fetch one image and record its path (or None on failure)."""
+                nonlocal cards_updated
                 try:
                     async with io_heavy:
                         path = await fetch_steam_image(app_id)
-                    fetched_paths[app_id] = path
                 except Exception as e:
                     self.logger.debug(f"Failed to fetch image for app {app_id}: {e}")
+                    return
+                if not path:
+                    return
+                for card in app_id_to_cards.get(app_id, []):
+                    card.set_image(str(path))
+                    card._image_loaded = True
+                    self._pending_image_cards.append(card)
+                    cards_updated += 1
+                self._schedule_image_flush()
 
             async with anyio.create_task_group() as tg:
-                for app_id in app_ids:
+                for app_id in app_id_to_cards:
                     tg.start_soon(fetch_with_id, app_id)
-
-            # Apply fetched images to cards
-            cards_updated = 0
-            for app_id, path in fetched_paths.items():
-                if path:
-                    for card in app_id_to_cards.get(app_id, []):
-                        card.set_image(str(path))
-                        card._image_loaded = True
-                        cards_updated += 1
-
-            # Single self.update() for all image updates (background task, so
-            # no auto-update follows). Skipped while detached: the images are
-            # set on the cards and go out with the view's re-add on attach.
-            if cards_updated > 0 and is_view_attached(self):
-                self.update()
 
             elapsed_ms = (time.perf_counter() - start_time) * 1000
             self.logger.debug(f"[PERF] Loaded {cards_updated} uncached images in {elapsed_ms:.1f}ms")
@@ -2369,10 +2322,15 @@ class GamesView(ThemeAwareMixin, ft.Column):
         except Exception as e:
             self.logger.warning(f"Error loading uncached images: {e}")
 
-    async def _on_tab_changed(self, e):
-        """Handle tab change - reapply all filters to new tab."""
-        self._apply_visibility()
-        self.update()
+    def _on_tab_changed(self, e):
+        """Tab change needs no update at all.
+
+        Each launcher has its own grid in the TabBarView, so card visibility
+        never depends on the selected tab (see _apply_visibility), and the
+        chip counts / subtitle are library-wide. The client already shows the
+        new tab; suppress the handler's trailing whole-page auto-update.
+        """
+        ft.context.disable_auto_update()
 
     async def _load_remaining_cards_progressive(
         self,
@@ -2388,10 +2346,17 @@ class GamesView(ThemeAwareMixin, ft.Column):
         """
         total = len(remaining)
         loaded = 0
+        # Geometric batches (24, 48, 96, ... capped): each batch ends in one
+        # whole-view update, whose cost grows with the cards already loaded,
+        # so doubling keeps the total near-linear instead of O(n^2).
+        batch_size = GAMES_BACKGROUND_BATCH_SIZE
+        i = 0
 
-        for i in range(0, total, GAMES_BACKGROUND_BATCH_SIZE):
+        while i < total:
+            batch = remaining[i:i + batch_size]
+            i += len(batch)
+            batch_size = min(batch_size * 2, GAMES_BACKGROUND_BATCH_MAX)
             try:
-                batch = remaining[i:i + GAMES_BACKGROUND_BATCH_SIZE]
 
                 # Create cards for this batch
                 new_cards_by_launcher: dict[str, list[GameCard]] = {}
@@ -2423,8 +2388,12 @@ class GamesView(ThemeAwareMixin, ft.Column):
                 # straight from create_card_fn is visible=True, so a library
                 # large enough to need background batches would show every
                 # ignored game past the first screenful even with "Hide
-                # ignored games" active (issue #299).
-                self._apply_visibility()
+                # ignored games" active (issue #299). Only the NEW cards: the
+                # earlier ones were filtered when they landed, and any filter
+                # change since re-ran _apply_visibility over everything.
+                for cards in new_cards_by_launcher.values():
+                    for card in cards:
+                        card.visible = self._card_passes_filters(card)
 
                 # Single update per batch (background task: nothing else flushes
                 # it). Skipped while detached - update() would NOT raise there,
@@ -2437,7 +2406,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
                     except RuntimeError:
                         pass
 
-                # Trigger image loading for uncached cards in this batch
+                # Queue artwork for uncached cards in this batch (shared worker)
                 uncached_in_batch = [
                     c
                     for cards in new_cards_by_launcher.values()
@@ -2445,14 +2414,13 @@ class GamesView(ThemeAwareMixin, ft.Column):
                     if not c._image_loaded and c.game.effective_steam_app_id
                 ]
                 if uncached_in_batch:
-                    img_task = asyncio.create_task(self._load_uncached_images(uncached_in_batch))
-                    register_task(img_task, "load_uncached_bg_images")
+                    self._enqueue_image_fetch(uncached_in_batch)
 
                 # Yield to event loop to keep UI responsive
                 await anyio.sleep(0.02)
 
             except Exception as e:
-                self.logger.error(f"Error in progressive batch {i}: {e}", exc_info=True)
+                self.logger.error(f"Error in progressive batch ending at {i}: {e}", exc_info=True)
                 # Continue to next batch — don't abandon remaining cards
 
         self.logger.debug(f"[PERF] Progressive loading complete: {loaded} additional cards")
@@ -2473,32 +2441,40 @@ class GamesView(ThemeAwareMixin, ft.Column):
                 pass
 
     async def _animate_cards_in(self, game_cards: list[GameCard]):
-        """Animate game cards with staggered fade-in for grid layout (optimized)"""
+        """Staggered first-load fade-in of the cards on screen.
+
+        Each step patches only that step's cards (page.update(*cards)), never
+        the whole view: opacity is the only thing that changes.
+        """
         # Small initial delay
         await anyio.sleep(0.1)
 
-        # For grid layout, animate first 12 cards in batches of 4 to reduce update calls
-        cards_to_animate = game_cards[:12]
+        cards_to_animate = game_cards[:CARD_ANIMATION_COUNT]
         batch_size = 4
 
         for batch_start in range(0, len(cards_to_animate), batch_size):
             if not is_view_attached(self):
                 break  # Navigated away mid-animation: land the final state below
-            batch_end = min(batch_start + batch_size, len(cards_to_animate))
-            # Set opacity for entire batch (respect ignored state)
-            for card in cards_to_animate[batch_start:batch_end]:
+            batch = cards_to_animate[batch_start:batch_start + batch_size]
+            for card in batch:
                 card.opacity = 0.5 if card.is_ignored else 1
-            # Single update per batch instead of per card (GamesView subtree only)
-            self.update()
+            try:
+                self._page_ref.update(*batch)
+            except Exception:
+                pass
             await anyio.sleep(0.08)  # 80ms delay per batch (smoother than 40ms per card)
 
-        # Set every card to its resting opacity (the remainder, plus any batch
-        # skipped above). Background task, so flush explicitly - unless
-        # detached, where the re-add on attach carries it.
-        for card in game_cards:
+        # Land every card at its resting opacity (any batch skipped above).
+        # Background task, so flush explicitly - unless detached, where the
+        # re-add on attach carries it.
+        pending = [c for c in game_cards if c.opacity != (0.5 if c.is_ignored else 1)]
+        for card in pending:
             card.opacity = 0.5 if card.is_ignored else 1
-        if is_view_attached(self):
-            self.update()
+        if pending and is_view_attached(self):
+            try:
+                self._page_ref.update(*pending)
+            except Exception:
+                pass
 
     async def _spin_refresh_button(self, done: anyio.Event) -> None:
         """Keep the refresh icon turning until ``done`` is set.
@@ -2703,31 +2679,46 @@ class GamesView(ThemeAwareMixin, ft.Column):
     def _get_search_suggestions(self, query: str) -> list[str]:
         """Return game display names matching the query (for search dropdown)."""
         query = query.lower()
-        matches: list[str] = []
+        # (display_name, lowered) pairs are cached and rebuilt only when the
+        # card set changes size; a re-resolved name (apply_resolution) is
+        # picked up by invalidate_search_suggestions().
+        if self._suggestion_names_size != len(self.game_cards):
+            self.invalidate_search_suggestions()
+        matched: list[tuple[str, str]] = []
         seen: set[str] = set()
+        for name, lowered in self._suggestion_names:
+            if query in lowered and lowered not in seen:
+                matched.append((name, lowered))
+                seen.add(lowered)
+        # Prefix matches first, then alphabetical
+        matched.sort(key=lambda m: (not m[1].startswith(query), m[1]))
+        return [name for name, _ in matched]
+
+    def invalidate_search_suggestions(self) -> None:
+        """Rebuild the lowercased-name cache behind _get_search_suggestions."""
+        names = []
         for card in self.game_cards.values():
             name = card.game.display_name
-            if query in name.lower() and name.lower() not in seen:
-                matches.append(name)
-                seen.add(name.lower())
-        # Prefix matches first, then alphabetical
-        matches.sort(key=lambda n: (not n.lower().startswith(query), n.lower()))
-        return matches
+            names.append((name, name.lower()))
+        self._suggestion_names = names
+        self._suggestion_names_size = len(self.game_cards)
 
     def _apply_visibility(self) -> int:
-        """Apply all filters to set card visibility. Returns matching count."""
+        """Apply all filters to set card visibility.
+
+        Returns the matching count for the CURRENT launcher tab (what the
+        user sees, used for search history). Visibility itself is
+        tab-independent: every launcher has its own grid in the TabBarView,
+        so hiding other launchers' cards was redundant - and forced a
+        whole-view update on every tab switch to undo it.
+        """
         current_launcher = self._get_current_launcher()
         matching = 0
 
-        for game_id, card in self.game_cards.items():
-            # Launcher tab filter
-            if current_launcher and card.game.launcher != current_launcher:
-                card.visible = False
-                continue
-
+        for card in self.game_cards.values():
             visible = self._card_passes_filters(card)
             card.visible = visible
-            if visible:
+            if visible and (not current_launcher or card.game.launcher == current_launcher):
                 matching += 1
 
         return matching
@@ -2834,6 +2825,8 @@ class GamesView(ThemeAwareMixin, ft.Column):
         # GamesView just needs to log; no additional DB work needed here since
         # the dialog already called db_manager.set_game_override().
         game_name = game.primary_game.name if isinstance(game, MergedGame) else game.name
+        # The card's display name may have changed: drop the suggestion cache.
+        self._suggestion_names_size = -1
         if override_steam_app_id:
             self.logger.info(
                 f"Game '{game_name}' linked to Steam App ID {override_steam_app_id} "
@@ -3085,43 +3078,63 @@ class GamesView(ThemeAwareMixin, ft.Column):
             return
 
         game_ids = list(self.game_cards.keys())
+        # A merged card spans every install of the game, so refresh and
+        # aggregate over all of its game ids (as _build_launcher_tabs does),
+        # not just the primary one.
+        ids_by_card: dict[int, list[int]] = {}
+        for gid, card in self.game_cards.items():
+            merged = getattr(card, "merged_game", None)
+            ids_by_card[gid] = list(merged.all_game_ids) if merged is not None else [gid]
+        all_ids = [i for ids in ids_by_card.values() for i in ids]
 
-        # Refresh versions from filesystem -> DB for all games in parallel
-        # (anyio task group; results kept index-aligned with game_ids).
-        results: list[Any] = [None] * len(game_ids)
-
-        async def _refresh(i: int, gid: int) -> None:
-            try:
-                results[i] = await db_manager.refresh_dll_versions_for_game(gid)
-            except Exception as e:
-                results[i] = e
-
-        async with anyio.create_task_group() as tg:
-            for i, gid in enumerate(game_ids):
-                tg.start_soon(_refresh, i, gid)
+        # ONE batched filesystem -> DB refresh on a worker thread (it
+        # fingerprint-skips unchanged files) instead of a task per game.
+        try:
+            dlls_by_id: dict[int, list[GameDLL]] = await anyio.to_thread.run_sync(
+                db_manager.batch_refresh_dll_versions_sync, all_ids, limiter=thread_io
+            )
+        except Exception as ex:
+            self.logger.warning(f"Failed to refresh DLL versions: {ex}")
+            return
 
         # Batch-fetch fresh backup groups so restore menus also re-sync after bulk update
         try:
-            all_backup_groups = await anyio.to_thread.run_sync(
-                db_manager.batch_get_backups_grouped_sync, game_ids, limiter=thread_io
+            backups_by_id = await anyio.to_thread.run_sync(
+                db_manager.batch_get_backups_grouped_sync, all_ids, limiter=thread_io
             )
         except Exception as ex:
             self.logger.warning(f"Failed to batch-fetch backup groups: {ex}")
-            all_backup_groups = {}
+            backups_by_id = {}
 
         refreshed = 0
-        for game_id, result in zip(game_ids, results):
-            if isinstance(result, Exception):
-                self.logger.warning(f"Failed to refresh DLLs for game {game_id}: {result}")
-                continue
+        for game_id, ids in ids_by_card.items():
             card = self.game_cards.get(game_id)
-            if card and result:
-                # No per-card flushes (two updates per card); one below.
-                await card.refresh_dlls(result, update=False)
-                await card.refresh_restore_button(all_backup_groups.get(game_id, {}), update=False)
-                refreshed += 1
+            if card is None:
+                continue
+            new_dlls: list[GameDLL] = []
+            new_groups: dict[str, list] = {}
+            for i in ids:
+                new_dlls.extend(dlls_by_id.get(i, []))
+                for dll_type, backups in backups_by_id.get(i, {}).items():
+                    new_groups.setdefault(dll_type, []).extend(backups)
+            if not new_dlls:
+                continue
+            # Skip cards whose state did not change: rebuilding the badge and
+            # the restore trigger would only produce an identical patch.
+            dlls_changed = _dll_signature(new_dlls) != _dll_signature(getattr(card, "dlls", None))
+            backups_changed = _backup_signature(new_groups) != _backup_signature(
+                getattr(card, "backup_groups", None)
+            )
+            if not (dlls_changed or backups_changed):
+                continue
+            # No per-card flushes (two updates per card); one below.
+            if dlls_changed:
+                await card.refresh_dlls(new_dlls, update=False)
+            if backups_changed:
+                await card.refresh_restore_button(new_groups, update=False)
+            refreshed += 1
 
-        self.logger.info(f"Refreshed DLL badges for {refreshed}/{len(game_ids)} game cards")
+        self.logger.info(f"Refreshed DLL badges for {refreshed}/{len(game_ids)} game cards (unchanged cards skipped)")
 
         # Badge refresh can flip needs_update/has_backups for many cards at
         # once (bulk update reconciliation) — recount the filter chips.

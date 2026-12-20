@@ -1328,8 +1328,14 @@ def get_all_dll_paths() -> dict[str, str]:
         return dict(LATEST_DLL_PATHS)
 
 
-def initialize_dll_paths():
-    """Initialize the DLL paths after all modules are loaded (thread-safe)"""
+def initialize_dll_paths(*, allow_download: bool = True):
+    """Initialize the DLL paths after all modules are loaded (thread-safe)
+
+    Args:
+        allow_download: Passed to get_local_dll_path(). With False, a DLL that
+            isn't cached resolves to None instead of triggering a blocking
+            download (the async cache init has already tried to fetch it).
+    """
     from .dll_repository import get_local_dll_path
 
     global LATEST_DLL_PATHS
@@ -1344,7 +1350,7 @@ def initialize_dll_paths():
 
     # Build the dict outside the lock to minimize lock time
     new_paths = {
-        dll_name: get_local_dll_path(dll_name)
+        dll_name: get_local_dll_path(dll_name, allow_download=allow_download)
         for dll_name in DLL_TYPE_MAP
     }
 

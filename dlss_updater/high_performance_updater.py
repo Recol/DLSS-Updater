@@ -1,33 +1,33 @@
 """
 High-Performance DLL Update Pipeline
 
-This module implements a memory-mapped source caching system and batch backup
-operations for maximum update throughput. It provides:
+This module implements a batched, parallel update pipeline. It provides:
 
 1. MemoryPressureMonitor - Adaptive memory management based on system RAM usage
-2. SourceDLLMemoryCache - Memory-mapped source DLLs for zero-copy reads
+2. SourceDLLMemoryCache - Registry of the source DLL files to copy from
 3. BackupManifest - Atomic batch backup tracking with rollback support
 4. HighPerformanceUpdateManager - 4-phase pipeline orchestration
 
 The 4-phase pipeline:
-- Phase 0: Load all source DLLs into memory cache
-- Phase 1: Create all backups in parallel
-- Phase 2: Write updates in parallel from cache
+- Phase 0: Register the source DLLs
+- Phase 1: Create all backups in parallel (hard links where the volume allows,
+  so no DLL data is copied; see updater.create_backup)
+- Phase 2: Copy each source beside its target and atomically rename it in
 - Phase 3: Verify updates and cleanup resources
 
 Thread-safety: All classes use threading.Lock for Python 3.14 free-threading
-compatibility where the GIL may be disabled.
+compatibility where the GIL may be disabled. No lock is held across I/O.
 
 Performance characteristics:
-- Memory-mapped I/O eliminates redundant disk reads
-- Parallel backup creation maximizes disk throughput
-- Batch writes from cache reduce I/O latency
-- Adaptive memory management prevents OOM conditions
+- Kernel-side file copies (CopyFile2 / copy_file_range) - no DLL bytes pass
+  through the Python heap, and writers never wait on each other
+- Backups by hard link cost a metadata write instead of a full copy
+- Every target is replaced by rename, so a failed write never leaves a
+  half-written DLL behind
 """
 
 import asyncio
 import inspect
-import mmap
 import os
 import shutil
 import stat
@@ -56,9 +56,11 @@ from .dll_repository import is_known_bad_dll
 from .updater import (
     create_backup,
     get_dll_version,
+    detach_backup,
     is_file_in_use,
     parse_version,
     remove_read_only,
+    replace_file_atomically,
     restore_permissions,
 )
 from .task_registry import register_task
@@ -315,127 +317,65 @@ class MemoryPressureMonitor:
 
 class SourceDLLMemoryCache:
     """
-    Memory-mapped cache for source DLL files.
+    Registry of the source DLLs a batch update copies from.
 
-    Uses mmap module to memory-map source DLL files, enabling:
-    - Zero-copy reads for parallel update writes
-    - Automatic memory management by the OS
-    - Efficient handling of large DLL files
+    This used to memory-map every source DLL and hand each worker a full
+    ``bytes`` copy of it (``mm.read()``, up to ~70MB per target) under a global
+    lock, which both serialised Phase 2 and multiplied memory by the number of
+    concurrent writers. Phase 2 now copies the cached source FILE straight to a
+    temp file beside each target (``shutil.copy2`` - CopyFile2 on Windows,
+    copy_file_range/sendfile on Linux) and renames it into place, so the OS page
+    cache does the sharing and nothing is held here but paths and sizes.
+
+    The class name and stats are kept for the pipeline's logging. The lock only
+    guards the small dicts and counters - no I/O ever happens under it.
 
     Thread-safe for Python 3.14 free-threading compatibility.
-
-    Example:
-        cache = SourceDLLMemoryCache(memory_monitor)
-
-        # Load all source DLLs
-        await cache.load_all_sources(LATEST_DLL_PATHS)
-
-        # Get cached data for writing
-        data = cache.get_source_data("nvngx_dlss.dll")
-        if data:
-            with open(target_path, "wb") as f:
-                f.write(data)
-
-        # Cleanup
-        cache.release_all()
     """
 
     def __init__(self, memory_monitor: MemoryPressureMonitor | None = None):
         """
-        Initialize the source DLL cache.
+        Initialize the source DLL registry.
 
         Args:
-            memory_monitor: Optional memory monitor for adaptive caching.
-                            If not provided, a new one is created.
+            memory_monitor: Accepted for API compatibility; nothing is mapped
+                into memory any more, so it is no longer consulted.
         """
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[mmap.mmap, int]] = {}  # dll_name -> (mmap_obj, file_handle)
-        self._file_handles: dict[str, int] = {}  # dll_name -> file descriptor
+        self._paths: dict[str, str] = {}  # dll_name -> source path
         self._sizes: dict[str, int] = {}  # dll_name -> size in bytes
-        self._memory_monitor = memory_monitor or MemoryPressureMonitor()
-        self._stats = CacheStats(
-            dlls_cached=0,
-            total_size_bytes=0,
-            cache_hits=0,
-            cache_misses=0
-        )
+        self._memory_monitor = memory_monitor
+        self._hits = 0
+        self._misses = 0
 
     def load_source(self, dll_name: str, dll_path: str) -> bool:
         """
-        Load a source DLL into the memory-mapped cache.
-
-        Args:
-            dll_name: Name of the DLL (e.g., "nvngx_dlss.dll")
-            dll_path: Full path to the DLL file
+        Register a source DLL (validates it exists and records its size).
 
         Returns:
-            True if successfully loaded, False otherwise
+            True if registered, False if the file is missing/unreadable
         """
-        path = Path(dll_path)
-
-        if not path.exists():
-            logger.warning(f"[CACHE] Source DLL not found: {dll_path}")
-            return False
-
         try:
-            file_size = path.stat().st_size
-
-            # Check if we can allocate this much memory
-            if not self._memory_monitor.can_allocate(file_size):
-                logger.warning(
-                    f"[CACHE] Insufficient memory to cache {dll_name} "
-                    f"({file_size / (1024*1024):.1f}MB)"
-                )
-                return False
-
-            with self._lock:
-                # Already cached?
-                if dll_name in self._cache:
-                    logger.debug(f"[CACHE] {dll_name} already cached")
-                    return True
-
-                # Open file and create memory map
-                # On Windows, use ACCESS_READ for read-only memory mapping
-                # O_BINARY only exists on Windows; POSIX has no text/binary
-                # distinction so it's safe to fall back to 0 there.
-                fd = os.open(dll_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-                try:
-                    mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
-
-                    self._cache[dll_name] = (mm, fd)
-                    self._file_handles[dll_name] = fd
-                    self._sizes[dll_name] = file_size
-
-                    # Update stats
-                    self._stats = CacheStats(
-                        dlls_cached=len(self._cache),
-                        total_size_bytes=sum(self._sizes.values()),
-                        cache_hits=self._stats.cache_hits,
-                        cache_misses=self._stats.cache_misses
-                    )
-
-                    logger.info(
-                        f"[CACHE] Loaded {dll_name} ({file_size / (1024*1024):.2f}MB)"
-                    )
-                    return True
-
-                except Exception as e:
-                    os.close(fd)
-                    raise e
-
-        except Exception as e:
-            logger.error(f"[CACHE] Failed to load {dll_name}: {e}", exc_info=True)
+            size = os.stat(dll_path).st_size
+        except OSError as e:
+            logger.warning(f"[CACHE] Source DLL not available: {dll_path} ({e})")
             return False
+
+        with self._lock:
+            self._paths[dll_name] = str(dll_path)
+            self._sizes[dll_name] = size
+        logger.debug(f"[CACHE] Registered {dll_name} ({size / (1024*1024):.2f}MB)")
+        return True
 
     def load_all_sources(self, dll_paths_dict: dict[str, str]) -> int:
         """
-        Load multiple source DLLs into cache.
+        Register multiple source DLLs.
 
         Args:
             dll_paths_dict: Dictionary mapping DLL names to file paths
 
         Returns:
-            Number of DLLs successfully loaded
+            Number of DLLs successfully registered
         """
         loaded_count = 0
 
@@ -444,147 +384,49 @@ class SourceDLLMemoryCache:
                 loaded_count += 1
 
         logger.info(
-            f"[CACHE] Loaded {loaded_count}/{len(dll_paths_dict)} source DLLs "
+            f"[CACHE] Registered {loaded_count}/{len(dll_paths_dict)} source DLLs "
             f"({self.total_size_bytes / (1024*1024):.1f}MB total)"
         )
         return loaded_count
 
-    def get_source_data(self, dll_name: str) -> bytes | None:
+    def get_source_path(self, dll_name: str) -> str | None:
         """
-        Get cached source DLL data as bytes.
+        Path of a registered source DLL, or None (counted as a miss).
 
-        This returns a copy of the data (not a view) to ensure thread safety
-        during parallel writes.
-
-        Args:
-            dll_name: Name of the DLL to retrieve
-
-        Returns:
-            DLL file contents as bytes, or None if not cached
+        Only a dict lookup and a counter bump happen under the lock; the copy
+        that follows runs outside it, fully parallel.
         """
         with self._lock:
-            if dll_name not in self._cache:
-                # Update miss count
-                self._stats = CacheStats(
-                    dlls_cached=self._stats.dlls_cached,
-                    total_size_bytes=self._stats.total_size_bytes,
-                    cache_hits=self._stats.cache_hits,
-                    cache_misses=self._stats.cache_misses + 1
-                )
-                return None
-
-            mm, _ = self._cache[dll_name]
-
-            # Update hit count
-            self._stats = CacheStats(
-                dlls_cached=self._stats.dlls_cached,
-                total_size_bytes=self._stats.total_size_bytes,
-                cache_hits=self._stats.cache_hits + 1,
-                cache_misses=self._stats.cache_misses
-            )
-
-            # Return a copy of the data for thread safety
-            mm.seek(0)
-            return mm.read()
-
-    def get_source_view(self, dll_name: str) -> memoryview | None:
-        """
-        Get a memory view of the cached source DLL.
-
-        WARNING: The returned memoryview is only valid while the cache entry
-        exists. Do not use after calling release_all().
-
-        For thread-safe parallel writes, prefer get_source_data() instead.
-
-        Args:
-            dll_name: Name of the DLL to retrieve
-
-        Returns:
-            Memory view of the DLL data, or None if not cached
-        """
-        with self._lock:
-            if dll_name not in self._cache:
-                return None
-
-            mm, _ = self._cache[dll_name]
-            return memoryview(mm)
+            path = self._paths.get(dll_name)
+            if path is None:
+                self._misses += 1
+            else:
+                self._hits += 1
+            return path
 
     def is_cached(self, dll_name: str) -> bool:
-        """Check if a DLL is in the cache."""
+        """Check if a DLL is registered."""
         with self._lock:
-            return dll_name in self._cache
+            return dll_name in self._paths
 
     def release(self, dll_name: str) -> bool:
-        """
-        Release a single cached DLL.
-
-        Args:
-            dll_name: Name of the DLL to release
-
-        Returns:
-            True if released, False if not found
-        """
+        """Forget a single registered DLL. Returns False if it wasn't registered."""
         with self._lock:
-            if dll_name not in self._cache:
+            if dll_name not in self._paths:
                 return False
-
-            mm, fd = self._cache[dll_name]
-
-            try:
-                mm.close()
-                os.close(fd)
-            except Exception as e:
-                logger.warning(f"[CACHE] Error releasing {dll_name}: {e}")
-
-            del self._cache[dll_name]
-            del self._file_handles[dll_name]
-            size = self._sizes.pop(dll_name, 0)
-
-            # Update stats
-            self._stats = CacheStats(
-                dlls_cached=len(self._cache),
-                total_size_bytes=sum(self._sizes.values()),
-                cache_hits=self._stats.cache_hits,
-                cache_misses=self._stats.cache_misses
-            )
-
-            logger.debug(f"[CACHE] Released {dll_name} ({size / (1024*1024):.2f}MB)")
+            del self._paths[dll_name]
+            self._sizes.pop(dll_name, None)
             return True
 
     def release_all(self) -> None:
-        """
-        Release all cached DLLs and free resources.
-
-        Should be called in a finally block or cleanup phase.
-        """
+        """Forget every registered DLL (nothing to unmap or close)."""
         with self._lock:
-            for dll_name, (mm, fd) in list(self._cache.items()):
-                try:
-                    mm.close()
-                    os.close(fd)
-                except Exception as e:
-                    logger.warning(f"[CACHE] Error releasing {dll_name}: {e}")
-
-            total_released = self._stats.total_size_bytes
-            self._cache.clear()
-            self._file_handles.clear()
+            self._paths.clear()
             self._sizes.clear()
-
-            # Reset stats
-            self._stats = CacheStats(
-                dlls_cached=0,
-                total_size_bytes=0,
-                cache_hits=self._stats.cache_hits,
-                cache_misses=self._stats.cache_misses
-            )
-
-            logger.info(
-                f"[CACHE] Released all cached DLLs ({total_released / (1024*1024):.1f}MB)"
-            )
 
     @property
     def total_size_bytes(self) -> int:
-        """Total size of all cached DLLs in bytes."""
+        """Total size of all registered DLLs in bytes."""
         with self._lock:
             return sum(self._sizes.values())
 
@@ -592,11 +434,12 @@ class SourceDLLMemoryCache:
     def stats(self) -> CacheStats:
         """Get current cache statistics."""
         with self._lock:
-            return self._stats
-
-    def __del__(self):
-        """Ensure resources are released on garbage collection."""
-        self.release_all()
+            return CacheStats(
+                dlls_cached=len(self._paths),
+                total_size_bytes=sum(self._sizes.values()),
+                cache_hits=self._hits,
+                cache_misses=self._misses,
+            )
 
 
 # =============================================================================
@@ -774,6 +617,15 @@ class BackupManifest:
                         )
                         results["failure_count"] += 1
                         continue
+
+                    # A hard-linked backup that still IS the original means the
+                    # target was never replaced: nothing to restore.
+                    try:
+                        if original_path.exists() and os.path.samefile(original_path, backup_path):
+                            results["success_count"] += 1
+                            continue
+                    except OSError:
+                        pass
 
                     # Remove any partial update
                     if original_path.exists():
@@ -1209,6 +1061,24 @@ class HighPerformanceUpdateManager:
             if self._source_cache:
                 self._source_cache.release_all()
 
+            # Phase 1 backups are hard links. Any target that was not replaced
+            # (cancel, skip, lock, failure, abort) still shares its file with
+            # its backup; give those backups their own copy. Replaced targets
+            # are a cheap samefile() no-op. Shielded so a cancelled caller
+            # can't leave a backup that is secretly the live DLL.
+            if self._backup_manifest is not None and len(self._backup_manifest):
+                entries = self._backup_manifest.get_entries()
+
+                def _detach_all() -> None:
+                    for entry in entries:
+                        detach_backup(entry.original_path, entry.backup_path)
+
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await anyio.to_thread.run_sync(_detach_all, limiter=thread_io)
+                    except Exception as e:
+                        logger.warning(f"[PIPELINE] Backup detach pass failed: {e}")
+
             # Worker threads are awaited by each phase's anyio.create_task_group
             # before that phase returns, so no thread pool needs draining here.
 
@@ -1481,7 +1351,9 @@ class HighPerformanceUpdateManager:
         """
         try:
             path = Path(target_path)
-            backup_path = create_backup(path)
+            # Hard-linked backup (no data copied); Phase 2 renames the new DLL
+            # over the target, after which the link holds the only old copy.
+            backup_path = create_backup(path, link=True)
 
             if backup_path:
                 return {
@@ -1603,67 +1475,24 @@ class HighPerformanceUpdateManager:
             if not target_path.exists():
                 return make_result(False, "Target file not found", skipped=True)
 
-            # Get source data from cache
-            source_data = self._source_cache.get_source_data(task.source_dll_name)
-
-            if source_data is None:
-                # Source not in cache - try direct file copy
+            # Resolve the source file (registered in Phase 0; fall back to the
+            # live path map for anything Phase 0 couldn't register).
+            cache = self._source_cache
+            source_path = cache.get_source_path(task.source_dll_name) if cache else None
+            if source_path is None:
                 source_path = LATEST_DLL_PATHS.get(task.source_dll_name)
-                if not source_path or not Path(source_path).exists():
-                    return make_result(False, f"Source DLL not found: {task.source_dll_name}", skipped=True)
+                logger.debug(f"[PHASE 2] Cache miss for {task.source_dll_name}, using path map")
+            if not source_path or not Path(source_path).exists():
+                return make_result(False, f"Source DLL not found: {task.source_dll_name}", skipped=True)
 
-                # Fall back to standard copy
-                logger.debug(f"[PHASE 2] Cache miss for {task.source_dll_name}, using file copy")
-
-                # Reuse versions computed in the pre-filter phase; only re-parse
-                # on a cache miss (task included without a prior version check).
-                existing_version = task.existing_version
-                if existing_version is None:
-                    existing_version = get_dll_version(target_path)
-                latest_version = task.latest_version
-                if latest_version is None:
-                    latest_version = get_dll_version(source_path)
-
-                if existing_version and latest_version:
-                    # Known-bad builds report the same version as the clean
-                    # replacement - never skip those
-                    if parse_version(existing_version) >= parse_version(latest_version) \
-                            and not is_known_bad_dll(target_path.name, target_path):
-                        return make_result(
-                            False, f"Already up-to-date ({existing_version})",
-                            skipped=True, old_version=existing_version, new_version=latest_version
-                        )
-
-                # Check if file is in use
-                if is_file_in_use(str(target_path)):
-                    return make_result(
-                        False, "File is in use", skipped=False,
-                        old_version=existing_version, new_version=latest_version
-                    )
-
-                # Perform update using shutil
-                original_permissions = os.stat(target_path).st_mode
-                remove_read_only(target_path)
-
-                os.remove(target_path)
-                shutil.copyfile(source_path, target_path)
-                restore_permissions(target_path, original_permissions)
-
-                return make_result(
-                    True, old_version=existing_version, new_version=latest_version
-                )
-
-            # Use cached source data
-            source_path = LATEST_DLL_PATHS.get(task.source_dll_name)
-
-            # Reuse versions computed in the pre-filter phase; only re-parse on a
-            # cache miss (task included without a prior version check).
+            # Reuse versions computed in the pre-filter phase; only re-parse when
+            # the task was included without a prior version check.
             existing_version = task.existing_version
             if existing_version is None:
                 existing_version = get_dll_version(target_path)
             latest_version = task.latest_version
             if latest_version is None:
-                latest_version = get_dll_version(source_path) if source_path else None
+                latest_version = get_dll_version(source_path)
 
             if existing_version and latest_version:
                 # Known-bad builds report the same version as the clean
@@ -1682,17 +1511,18 @@ class HighPerformanceUpdateManager:
                     old_version=existing_version, new_version=latest_version
                 )
 
-            # Perform update from cache
+            # Copy beside the target, then rename over it: the original stays
+            # intact until the atomic swap, so a failed copy needs no rollback.
             original_permissions = os.stat(target_path).st_mode
             remove_read_only(target_path)
-
-            os.remove(target_path)
-
-            # Write from cache
-            with open(target_path, "wb") as f:
-                f.write(source_data)
-
-            restore_permissions(target_path, original_permissions)
+            try:
+                replace_file_atomically(source_path, target_path, original_permissions)
+            except Exception:
+                try:
+                    restore_permissions(target_path, original_permissions)
+                except OSError:
+                    pass
+                raise
 
             # Verify update
             new_version = get_dll_version(target_path)

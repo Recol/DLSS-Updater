@@ -3113,14 +3113,10 @@ class MainView(ft.Column):
                 except Exception as e:
                     self.logger.warning(f"Error shutting down games view: {e}")
 
-                # Step 3: Stop cache manager (releases memory maps, stops cleanup loop)
+                # Step 3: formerly "stop cache manager" - cache_manager is now a
+                # no-op stub with nothing to release. The step is kept so the
+                # shutdown dialog's step numbering stays unchanged.
                 await report_progress(3)
-                try:
-                    from dlss_updater.cache_manager import cache_manager
-                    await cache_manager.stop()
-                    self.logger.info("Cache manager stopped")
-                except Exception as e:
-                    self.logger.warning(f"Error stopping cache manager: {e}")
 
                 # Step 4: Shutdown search service (saves history, releases indexes)
                 await report_progress(4)

@@ -29,7 +29,7 @@ class FletLoggerHandler(logging.Handler):
     BATCH_FLUSH_INTERVAL_MS = 200  # Flush every 200ms
     MAX_BATCH_SIZE = 50  # Force flush if batch exceeds this
 
-    def __init__(self, log_column: ft.Column, page: ft.Page, logger_panel: 'LoggerPanel'):
+    def __init__(self, log_column: ft.ListView, page: ft.Page, logger_panel: 'LoggerPanel'):
         super().__init__()
         self.log_column = log_column
         self._page_ref = page
@@ -134,8 +134,13 @@ class FletLoggerHandler(logging.Handler):
             return
 
         has_error = False
+        panel = self.logger_panel
+        current_filter = panel.current_filter
+        controls = self.log_column.controls
 
-        # Add all entries to the log column
+        # Add all entries to the log list. No per-row on_hover: a handler per
+        # row meant a server round trip and a row update for every mouse pass
+        # over the log, for a 4% tint.
         for msg, color, icon, level in entries:
             log_entry = ft.Container(
                 content=ft.Row(
@@ -154,21 +159,23 @@ class FletLoggerHandler(logging.Handler):
                 ),
                 padding=ft.Padding.symmetric(vertical=4, horizontal=8),
                 border_radius=6,
-                opacity=1,  # No fade animation - instant display for performance
                 data=level,  # Store level for filtering
-                bgcolor=ft.Colors.TRANSPARENT,
+                # New rows honour the active level filter too.
+                visible=current_filter == "ALL" or level == current_filter,
             )
-            # Set hover handler after creation to avoid forward reference
-            log_entry.on_hover = lambda e, entry=log_entry: self._on_log_hover(e, entry)
+            controls.append(log_entry)
+            panel._count_level(level, +1)
 
-            self.log_column.controls.append(log_entry)
-
-            if level in ["ERROR", "CRITICAL"]:
+            if level in ("ERROR", "CRITICAL"):
                 has_error = True
 
-        # Enforce max lines limit
-        while len(self.log_column.controls) > self.max_lines:
-            self.log_column.controls.pop(0)
+        # Enforce max lines limit: one slice delete (not a pop(0) per row),
+        # keeping the running warning/error counters in step.
+        excess = len(controls) - self.max_lines
+        if excess > 0:
+            for dropped in controls[:excess]:
+                panel._count_level(dropped.data, -1)
+            del controls[:excess]
 
         # Update log count badge
         self.logger_panel.update_log_count()
@@ -179,19 +186,6 @@ class FletLoggerHandler(logging.Handler):
 
         # Single page update for entire batch
         self._safe_update()
-
-    def _on_log_hover(self, e: ft.HoverEvent, container: ft.Container):
-        """Handle hover effect on log entries using control-level update"""
-        is_dark = self._registry.is_dark
-        if e.data is True or e.data == "true":
-            container.bgcolor = MD3Colors.HOVER_OVERLAY if is_dark else "rgba(0, 0, 0, 0.04)"
-        else:
-            container.bgcolor = ft.Colors.TRANSPARENT
-        # Use control-level update instead of page.update() for better performance
-        try:
-            container.update()
-        except RuntimeError:
-            pass  # Control may not be attached yet
 
 
 class LoggerPanel(ThemeAwareMixin, ft.Container):
@@ -234,10 +228,19 @@ class LoggerPanel(ThemeAwareMixin, ft.Container):
         # Get current theme
         is_dark = self._registry.is_dark
 
-        # Log column (scrollable)
-        self.log_column = ft.Column(
+        # Running WARNING / ERROR+CRITICAL counts behind the attention badge,
+        # maintained on append/trim/clear instead of rescanning up to 1000 rows
+        # on every flush.
+        self._warning_count = 0
+        self._error_count = 0
+
+        # Log list: a ListView builds rows on demand (only what is on screen is
+        # laid out, unlike a scrolling Column which lays out all 1000) and
+        # auto_scroll keeps the newest entry in view.
+        self.log_column = ft.ListView(
             controls=[],
             spacing=2,
+            auto_scroll=True,
             scroll=ft.Scrollbar(
                 thumb_visibility=False,   # appears on scroll, not at rest
                 thickness=8,
@@ -543,6 +546,8 @@ class LoggerPanel(ThemeAwareMixin, ft.Container):
     def clear_logs(self, e=None):
         """Clear all log entries"""
         self.log_column.controls.clear()
+        self._warning_count = 0
+        self._error_count = 0
         self.update_log_count()
         self.logger.info("Logs cleared")
         self._safe_update()
@@ -556,15 +561,8 @@ class LoggerPanel(ThemeAwareMixin, ft.Container):
         nothing. The badge now surfaces only records the user may want to act
         on, is hidden entirely at zero, and turns the error color when any
         ERROR/CRITICAL is present (else the neutral primary color)."""
-        error_count = 0
-        warning_count = 0
-        for entry in self.log_column.controls:
-            level = entry.data
-            if level in ("ERROR", "CRITICAL"):
-                error_count += 1
-            elif level == "WARNING":
-                warning_count += 1
-        count = error_count + warning_count
+        error_count = self._error_count
+        count = error_count + self._warning_count
 
         # Cap the displayed value so the badge stays compact (e.g. "99+")
         self.log_count_badge.content.value = "99+" if count > 99 else str(count)
@@ -581,6 +579,13 @@ class LoggerPanel(ThemeAwareMixin, ft.Container):
         )
         self.log_count_badge.bgcolor = badge_pair[0] if is_dark else badge_pair[1]
         # Note: No _safe_update() here - called from _flush_batch which does a single update
+
+    def _count_level(self, level: str, delta: int) -> None:
+        """Keep the running badge counters in step with the rows (+1 add, -1 drop)."""
+        if level in ("ERROR", "CRITICAL"):
+            self._error_count += delta
+        elif level == "WARNING":
+            self._warning_count += delta
 
     def expand_on_error(self):
         """Auto-expand panel when error occurs"""

@@ -1,15 +1,16 @@
 import hashlib
 import inspect
+import os
+import random
 import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 import anyio
 import msgspec
 import aiohttp
-import aiofiles
 from .logger import setup_logger
 from .config import initialize_dll_paths, update_latest_dll_versions_from_cache
-from .concurrency_limiters import io_heavy, io_extreme, thread_cpu
+from .concurrency_limiters import io_heavy, io_extreme, thread_cpu, thread_io
 
 logger = setup_logger()
 
@@ -139,6 +140,20 @@ _cache_init_lock = threading.Lock()
 # Shared aiohttp session for connection reuse
 _http_session: aiohttp.ClientSession | None = None
 
+# Session default: no wall-clock ceiling. This session also streams the
+# self-update installer and 40-160MB DLLs, where a `total` cancels a healthy
+# but slow transfer; a stalled socket is what sock_read catches. Small requests
+# (manifest, release metadata) pass SMALL_REQUEST_TIMEOUT per call.
+_SESSION_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
+SMALL_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=10)
+
+# Download retry policy: transient network errors, 429 and 5xx only.
+_DOWNLOAD_ATTEMPTS = 3
+_RETRY_BASE_DELAY_S = 1.0
+# Received bytes are written in batches of this size (on a worker thread), not
+# one await per network chunk.
+_WRITE_BATCH_BYTES = 4 * 1024 * 1024
+
 
 async def get_http_session() -> aiohttp.ClientSession:
     """Get or create shared HTTP session.
@@ -156,7 +171,13 @@ async def get_http_session() -> aiohttp.ClientSession:
         # Double-check after acquiring lock
         if _http_session is None or _http_session.closed:
             _http_session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=60)
+                timeout=_SESSION_TIMEOUT,
+                # Explicit pool: up to 16 parallel streams to one host (the
+                # DLL fan-out all hits raw.githubusercontent.com) and DNS kept
+                # for 5 minutes instead of re-resolving every 10s.
+                connector=aiohttp.TCPConnector(
+                    limit=64, limit_per_host=16, ttl_dns_cache=300
+                ),
             )
     return _http_session
 
@@ -164,14 +185,36 @@ async def get_http_session() -> aiohttp.ClientSession:
 async def close_http_session() -> None:
     """Close shared HTTP session (call on app shutdown).
 
+    The session is detached under the lock and closed outside it: awaiting
+    while holding a threading.Lock would block every other thread (and the
+    loop itself, if anything on it touched the lock) for the whole close.
+
     Thread-safe for free-threading (Python 3.14+).
     """
     global _http_session
 
     with _session_lock:
-        if _http_session and not _http_session.closed:
-            await _http_session.close()
-            _http_session = None
+        session = _http_session
+        _http_session = None
+    if session is not None and not session.closed:
+        await session.close()
+
+
+# One pooled niquests session for the legacy sync helpers below, created on
+# first use. Previously every sync call built and tore down its own connection.
+_sync_session = None
+_sync_session_lock = threading.Lock()
+
+
+def _get_sync_session():
+    global _sync_session
+    if _sync_session is None:
+        with _sync_session_lock:
+            if _sync_session is None:
+                import niquests
+
+                _sync_session = niquests.Session()
+    return _sync_session
 
 
 def ensure_cache_dir():
@@ -179,18 +222,26 @@ def ensure_cache_dir():
     Path(LOCAL_DLL_CACHE_DIR).mkdir(parents=True, exist_ok=True)
 
 
-def get_local_dll_path(dll_name, skip_update_check=False):
+def get_local_dll_path(dll_name, skip_update_check=False, *, allow_download=True):
     """Get path to cached DLL, download if newer version exists
 
     Args:
         dll_name: Name of the DLL file
         skip_update_check: If True, skip version comparison (used after cache init)
+        allow_download: If False, never touch the network: a DLL that isn't
+            cached resolves to None. initialize_dll_cache_async() uses this - it
+            has already tried (asynchronously) to download every manifest DLL
+            that was missing, so a second, blocking attempt could only stall
+            startup on timeouts, once per name, when offline.
     """
     ensure_cache_dir()
     local_path = Path(LOCAL_DLL_CACHE_DIR) / dll_name
 
     # If it doesn't exist locally, try to download
     if not local_path.exists():
+        if not allow_download:
+            logger.debug(f"{dll_name} is not cached")
+            return None
         if download_latest_dll(dll_name):
             return str(local_path)
         else:
@@ -201,26 +252,128 @@ def get_local_dll_path(dll_name, skip_update_check=False):
     with _cache_init_lock:
         cache_init = _cache_initialized
 
-    if not skip_update_check and not cache_init:
+    if allow_download and not skip_update_check and not cache_init:
         if check_for_dll_update(dll_name):
             download_latest_dll(dll_name)
 
     return str(local_path)
 
 
-async def get_remote_manifest_async() -> dict | None:
-    """Fetch the remote DLL manifest (async version)"""
+class HttpValidators(msgspec.Struct, omit_defaults=True):
+    """HTTP cache validators stored beside a cached response body."""
+
+    etag: str | None = None
+    last_modified: str | None = None
+
+
+_validators_encoder = msgspec.json.Encoder()
+_validators_decoder = msgspec.json.Decoder(HttpValidators)
+
+
+def read_validators(path: Path) -> HttpValidators:
+    """Validators saved at ``path``, or empty ones if absent/unreadable."""
     try:
+        return _validators_decoder.decode(path.read_bytes())
+    except (OSError, msgspec.DecodeError):
+        return HttpValidators()
+
+
+def conditional_headers(validators: HttpValidators) -> dict[str, str]:
+    """If-None-Match / If-Modified-Since headers for a revalidation request."""
+    headers: dict[str, str] = {}
+    if validators.etag:
+        headers["If-None-Match"] = validators.etag
+    if validators.last_modified:
+        headers["If-Modified-Since"] = validators.last_modified
+    return headers
+
+
+def validators_from_headers(headers) -> HttpValidators:
+    return HttpValidators(
+        etag=headers.get("ETag"), last_modified=headers.get("Last-Modified")
+    )
+
+
+def write_bytes_atomically(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` via a sibling temp file and os.replace."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def store_with_validators(body_path: Path, meta_path: Path, body: bytes,
+                          validators: HttpValidators) -> None:
+    """Persist a body and its validators so they always describe each other.
+
+    The validators are removed first and only written back after the body is
+    in place: a crash in between leaves a body without validators (costs one
+    unconditional fetch), never validators for a body we don't have (which
+    would turn every later 304 into a stale read).
+    """
+    try:
+        os.remove(meta_path)
+    except FileNotFoundError:
+        pass
+    write_bytes_atomically(body_path, body)
+    if validators.etag or validators.last_modified:
+        write_bytes_atomically(meta_path, _validators_encoder.encode(validators))
+
+
+def _manifest_path() -> Path:
+    return Path(LOCAL_DLL_CACHE_DIR) / "manifest.json"
+
+
+def _manifest_meta_path() -> Path:
+    return Path(LOCAL_DLL_CACHE_DIR) / "manifest.meta.json"
+
+
+async def get_remote_manifest_async() -> dict | None:
+    """Fetch the remote DLL manifest (async version).
+
+    Revalidates against the cached copy: the request carries the ETag /
+    Last-Modified saved with it, and a 304 reuses the cached body instead of
+    downloading and re-parsing the manifest. A fresh 200 is written to the
+    cache (with its validators) before returning, so callers no longer need to
+    call update_cached_manifest_async() themselves.
+    """
+    manifest_path = _manifest_path()
+    meta_path = _manifest_meta_path()
+    try:
+        has_cache = await anyio.to_thread.run_sync(manifest_path.exists, limiter=thread_io)
+        validators = (
+            await anyio.to_thread.run_sync(read_validators, meta_path, limiter=thread_io)
+            if has_cache else HttpValidators()
+        )
         session = await get_http_session()
         async with session.get(
             DLL_MANIFEST_URL,
-            timeout=aiohttp.ClientTimeout(total=10)
+            timeout=SMALL_REQUEST_TIMEOUT,
+            headers=conditional_headers(validators),
         ) as response:
+            if response.status == 304:
+                cached = await get_cached_manifest_async()
+                if cached is not None:
+                    logger.debug("DLL manifest unchanged (304), using cached copy")
+                    return cached
+                # Validators outlived their body: drop them and refetch fully.
+                await anyio.to_thread.run_sync(_remove_quietly, meta_path, limiter=thread_io)
+                return await _fetch_manifest_unconditionally()
             if response.status != 200:
                 logger.error(f"Failed to fetch DLL manifest: HTTP {response.status}")
                 return None
             content = await response.read()
-            return _json_decoder.decode(content)
+            new_validators = validators_from_headers(response.headers)
+        manifest = _json_decoder.decode(content)
+        await _store_manifest(manifest, new_validators)
+        return manifest
     except TimeoutError:
         logger.error("Timeout fetching DLL manifest")
         return None
@@ -232,11 +385,41 @@ async def get_remote_manifest_async() -> dict | None:
         return None
 
 
+async def _fetch_manifest_unconditionally() -> dict | None:
+    session = await get_http_session()
+    async with session.get(DLL_MANIFEST_URL, timeout=SMALL_REQUEST_TIMEOUT) as response:
+        if response.status != 200:
+            logger.error(f"Failed to fetch DLL manifest: HTTP {response.status}")
+            return None
+        content = await response.read()
+        validators = validators_from_headers(response.headers)
+    manifest = _json_decoder.decode(content)
+    await _store_manifest(manifest, validators)
+    return manifest
+
+
+async def _store_manifest(manifest: dict, validators: HttpValidators) -> None:
+    try:
+        encoded = msgspec.json.format(msgspec.json.encode(manifest), indent=2)
+        await anyio.to_thread.run_sync(
+            store_with_validators, _manifest_path(), _manifest_meta_path(),
+            encoded, validators, limiter=thread_io,
+        )
+    except Exception as e:
+        logger.error(f"Failed to update cached manifest: {e}")
+
+
+def _remove_quietly(path: Path) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def get_remote_manifest():
     """Fetch the remote DLL manifest (sync version - for backward compatibility)"""
-    import niquests as requests
     try:
-        response = requests.get(DLL_MANIFEST_URL, timeout=10)
+        response = _get_sync_session().get(DLL_MANIFEST_URL, timeout=10)
         response.raise_for_status()
         return _json_decoder.decode(response.content)
     except Exception as e:
@@ -246,35 +429,30 @@ def get_remote_manifest():
 
 def get_cached_manifest():
     """Get the cached manifest if available (sync version)"""
-    manifest_path = Path(LOCAL_DLL_CACHE_DIR) / "manifest.json"
-    if manifest_path.exists():
-        try:
-            with open(manifest_path, "rb") as f:
-                return _json_decoder.decode(f.read())
-        except Exception as e:
-            logger.error(f"Failed to read cached manifest: {e}")
+    manifest_path = _manifest_path()
+    try:
+        with open(manifest_path, "rb") as f:
+            return _json_decoder.decode(f.read())
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        logger.error(f"Failed to read cached manifest: {e}")
     return None
 
 
 async def get_cached_manifest_async():
     """Get the cached manifest if available (async version)"""
-    manifest_path = Path(LOCAL_DLL_CACHE_DIR) / "manifest.json"
-    if manifest_path.exists():
-        try:
-            async with aiofiles.open(manifest_path, "rb") as f:
-                content = await f.read()
-                return _json_decoder.decode(content)
-        except Exception as e:
-            logger.error(f"Failed to read cached manifest: {e}")
-    return None
+    return await anyio.to_thread.run_sync(get_cached_manifest, limiter=thread_io)
 
 
 def update_cached_manifest(manifest):
-    """Update the cached manifest (sync version)"""
-    manifest_path = Path(LOCAL_DLL_CACHE_DIR) / "manifest.json"
+    """Update the cached manifest (sync version).
+
+    Any saved HTTP validators are dropped: they described the previous body.
+    """
     try:
-        with open(manifest_path, "wb") as f:
-            f.write(msgspec.json.format(msgspec.json.encode(manifest), indent=2))
+        encoded = msgspec.json.format(msgspec.json.encode(manifest), indent=2)
+        store_with_validators(_manifest_path(), _manifest_meta_path(), encoded, HttpValidators())
         return True
     except Exception as e:
         logger.error(f"Failed to update cached manifest: {e}")
@@ -283,15 +461,7 @@ def update_cached_manifest(manifest):
 
 async def update_cached_manifest_async(manifest):
     """Update the cached manifest (async version)"""
-    manifest_path = Path(LOCAL_DLL_CACHE_DIR) / "manifest.json"
-    try:
-        encoded = msgspec.json.format(msgspec.json.encode(manifest), indent=2)
-        async with aiofiles.open(manifest_path, "wb") as f:
-            await f.write(encoded)
-        return True
-    except Exception as e:
-        logger.error(f"Failed to update cached manifest: {e}")
-        return False
+    return await anyio.to_thread.run_sync(update_cached_manifest, manifest, limiter=thread_io)
 
 
 async def check_for_dll_update_async(dll_name: str, manifest: dict | None = None) -> bool:
@@ -403,9 +573,109 @@ def check_for_dll_update(dll_name):
         return True
 
 
+class _RetryableDownloadError(Exception):
+    """A download failure worth retrying (transient network / server state)."""
+
+
+class _DownloadSink:
+    """Blocking file writer + optional sha256, driven from a worker thread."""
+
+    def __init__(self, path: Path, want_hash: bool):
+        self._f = open(path, "wb")
+        self._digest = hashlib.sha256() if want_hash else None
+
+    def write(self, data: bytes) -> None:
+        self._f.write(data)
+        if self._digest is not None:
+            self._digest.update(data)
+
+    def close(self) -> None:
+        self._f.close()
+
+    def hexdigest(self) -> str | None:
+        return self._digest.hexdigest() if self._digest is not None else None
+
+
+def _expected_integrity(dll_info: dict) -> tuple[str | None, int | None]:
+    """sha256/size the manifest publishes for a DLL, when it publishes them."""
+    sha = dll_info.get("sha256")
+    size = dll_info.get("size")
+    sha = sha.lower() if isinstance(sha, str) and len(sha) == 64 else None
+    size = size if isinstance(size, int) and size > 0 else None
+    return sha, size
+
+
+async def _stream_to_file(session, url: str, temp_path: Path, dll_name: str,
+                          expected_sha: str | None, expected_size: int | None,
+                          progress_callback) -> None:
+    """One download attempt into ``temp_path``. Raises on any failure."""
+    async with session.get(
+        url,
+        # Per-read, not per-download. A wall-clock `total` penalises large
+        # files rather than stalled ones (nvngx_dlssnr.dll is ~158 MB). sock_read
+        # fires only when no bytes arrive for 60s, which is what "stalled"
+        # actually means; sock_connect bounds an unreachable host.
+        timeout=aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60),
+    ) as response:
+        if response.status == 429 or response.status >= 500:
+            raise _RetryableDownloadError(f"HTTP {response.status}")
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}")
+
+        total_size = int(response.headers.get("content-length", 0) or 0)
+        downloaded = 0
+        sink = await anyio.to_thread.run_sync(
+            _DownloadSink, temp_path, expected_sha is not None, limiter=thread_io
+        )
+        try:
+            pending = bytearray()
+            # 256 KB network reads; disk writes batched to ~4 MB on a worker
+            # thread, so the loop never blocks on the disk.
+            async for chunk in response.content.iter_chunked(262144):
+                pending += chunk
+                downloaded += len(chunk)
+                if len(pending) >= _WRITE_BATCH_BYTES:
+                    data, pending = bytes(pending), bytearray()
+                    await anyio.to_thread.run_sync(sink.write, data, limiter=thread_io)
+
+                if progress_callback and total_size > 0:
+                    if inspect.iscoroutinefunction(progress_callback):
+                        await progress_callback(downloaded, total_size, dll_name)
+                    else:
+                        progress_callback(downloaded, total_size, dll_name)
+            if pending:
+                await anyio.to_thread.run_sync(sink.write, bytes(pending), limiter=thread_io)
+        finally:
+            # Shielded: a cancelled download must still release the handle,
+            # or the temp file can't be removed or replaced later (Windows).
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(sink.close, limiter=thread_io)
+
+    # A short body must never be cached as a DLL: it would later be copied
+    # over a game's.
+    if total_size and downloaded != total_size:
+        raise _RetryableDownloadError(
+            f"truncated download ({downloaded} of {total_size} bytes)"
+        )
+    if expected_size is not None and downloaded != expected_size:
+        raise RuntimeError(
+            f"size mismatch: got {downloaded} bytes, manifest says {expected_size}"
+        )
+    if expected_sha is not None:
+        actual = sink.hexdigest()
+        if actual != expected_sha:
+            raise RuntimeError(f"sha256 mismatch: got {actual}, manifest says {expected_sha}")
+
+
 async def download_latest_dll_async(dll_name: str, manifest: dict | None = None, progress_callback=None) -> bool:
     """
     Download the latest version of a DLL (async version with streaming)
+
+    Streams into ``<name>.tmp`` and renames it over the cached copy only once
+    the body is complete (and matches the manifest's sha256/size when the
+    manifest carries them), so the cache never holds a partial DLL. Transient
+    failures (connection errors, timeouts, 429/5xx, truncated bodies) are
+    retried with jittered exponential backoff.
 
     Args:
         dll_name: Name of the DLL to download
@@ -425,65 +695,35 @@ async def download_latest_dll_async(dll_name: str, manifest: dict | None = None,
 
     dll_info = manifest[dll_name]
     download_url = resolve_download_url(dll_name, dll_info)
+    expected_sha, expected_size = _expected_integrity(dll_info)
     local_path = Path(LOCAL_DLL_CACHE_DIR) / dll_name
     temp_path = local_path.with_suffix(local_path.suffix + ".tmp")
 
-    try:
-        session = await get_http_session()
-        async with session.get(
-            download_url,
-            # Per-read, not per-download. A wall-clock `total` penalises large
-            # files rather than stalled ones: libxess.dll is already ~78 MB and the
-            # FidelityFX SDK 2.x frame-generation DLL is ~40 MB, so total=120 meant
-            # a healthy-but-slow connection was cancelled mid-transfer. sock_read
-            # only fires when no bytes arrive for 60s, which is what "stalled"
-            # actually means; sock_connect bounds an unreachable host.
-            timeout=aiohttp.ClientTimeout(
-                total=None, sock_connect=30, sock_read=60
+    for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+        try:
+            session = await get_http_session()
+            await _stream_to_file(
+                session, download_url, temp_path, dll_name,
+                expected_sha, expected_size, progress_callback,
             )
-        ) as response:
-            if response.status != 200:
-                logger.error(f"Failed to download {dll_name}: HTTP {response.status}")
+            await anyio.to_thread.run_sync(os.replace, temp_path, local_path, limiter=thread_io)
+            logger.info(f"Successfully downloaded {dll_name} v{dll_info['version']}")
+            return True
+        except (_RetryableDownloadError, TimeoutError, aiohttp.ClientError) as e:
+            await anyio.to_thread.run_sync(_remove_quietly, temp_path, limiter=thread_io)
+            if attempt == _DOWNLOAD_ATTEMPTS:
+                logger.error(f"Failed to download {dll_name} after {attempt} attempts: {e!r}")
                 return False
-
-            total_size = int(response.headers.get('content-length', 0))
-            downloaded = 0
-
-            async with aiofiles.open(temp_path, 'wb') as f:
-                # 256 KB chunks - DLLs are multi-MB, so 8 KB meant thousands of
-                # tiny awaits/writes per download for no benefit.
-                async for chunk in response.content.iter_chunked(262144):
-                    await f.write(chunk)
-                    downloaded += len(chunk)
-
-                    if progress_callback and total_size > 0:
-                        if inspect.iscoroutinefunction(progress_callback):
-                            await progress_callback(downloaded, total_size, dll_name)
-                        else:
-                            progress_callback(downloaded, total_size, dll_name)
-
-        # Replace existing file using Python 3.14 Path.move()
-        if local_path.exists():
-            local_path.unlink()
-        temp_path.move(local_path)
-
-        logger.info(f"Successfully downloaded {dll_name} v{dll_info['version']}")
-        return True
-
-    except TimeoutError:
-        logger.error(f"Timeout downloading {dll_name}")
-        return False
-    except aiohttp.ClientError as e:
-        logger.error(f"Failed to download {dll_name}: {e}")
-        return False
-    except Exception as e:
-        logger.error(f"Failed to download {dll_name}: {e}")
-        if temp_path.exists():
-            try:
-                temp_path.unlink()
-            except:
-                pass
-        return False
+            delay = _RETRY_BASE_DELAY_S * (2 ** (attempt - 1)) * random.uniform(0.5, 1.5)
+            logger.warning(
+                f"Download of {dll_name} failed ({e!r}); retry {attempt}/{_DOWNLOAD_ATTEMPTS - 1} in {delay:.1f}s"
+            )
+            await anyio.sleep(delay)
+        except Exception as e:
+            await anyio.to_thread.run_sync(_remove_quietly, temp_path, limiter=thread_io)
+            logger.error(f"Failed to download {dll_name}: {e}")
+            return False
+    return False
 
 
 def download_latest_dll(dll_name, progress_callback=None):
@@ -494,8 +734,6 @@ def download_latest_dll(dll_name, progress_callback=None):
         dll_name: Name of the DLL to download
         progress_callback: Optional callback(bytes_downloaded, total_bytes, dll_name) for progress
     """
-    import niquests as requests
-
     manifest = get_remote_manifest()
     if not manifest:
         logger.error("Failed to fetch manifest, cannot download DLL")
@@ -507,32 +745,42 @@ def download_latest_dll(dll_name, progress_callback=None):
 
     dll_info = manifest[dll_name]
     download_url = resolve_download_url(dll_name, dll_info)
+    expected_sha, expected_size = _expected_integrity(dll_info)
     local_path = Path(LOCAL_DLL_CACHE_DIR) / dll_name
+    temp_path = local_path.with_suffix(local_path.suffix + ".tmp")
 
     try:
-        response = requests.get(download_url, stream=True, timeout=30)
+        response = _get_sync_session().get(download_url, stream=True, timeout=30)
         response.raise_for_status()
 
-        total_size = int(response.headers.get('content-length', 0))
-        temp_path = local_path.with_suffix(local_path.suffix + ".tmp")
+        total_size = int(response.headers.get('content-length', 0) or 0)
         downloaded = 0
+        digest = hashlib.sha256() if expected_sha else None
 
         with open(temp_path, "wb") as f:
             # 256 KB chunks - see download_latest_dll_async; DLLs are multi-MB.
             for chunk in response.iter_content(chunk_size=262144):
                 f.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
                 downloaded += len(chunk)
 
                 if progress_callback and total_size > 0:
                     progress_callback(downloaded, total_size, dll_name)
 
-        if local_path.exists():
-            local_path.unlink()
-        temp_path.move(local_path)
+        if total_size and downloaded != total_size:
+            raise RuntimeError(f"truncated download ({downloaded} of {total_size} bytes)")
+        if expected_size is not None and downloaded != expected_size:
+            raise RuntimeError(f"size mismatch: got {downloaded}, manifest says {expected_size}")
+        if digest is not None and digest.hexdigest() != expected_sha:
+            raise RuntimeError("sha256 mismatch")
+
+        os.replace(temp_path, local_path)
 
         logger.info(f"Successfully downloaded {dll_name} v{dll_info['version']}")
         return True
     except Exception as e:
+        _remove_quietly(temp_path)
         logger.error(f"Failed to download {dll_name}: {e}")
         return False
 
@@ -570,10 +818,10 @@ async def initialize_dll_cache_async(progress_callback=None):
     await report_progress(0, 100, "Fetching DLL manifest...")
 
     # Fetch latest manifest
+    # get_remote_manifest_async() revalidates against, and refreshes, the
+    # cached manifest itself.
     manifest = await get_remote_manifest_async()
     if manifest:
-        await update_cached_manifest_async(manifest)
-
         await report_progress(10, 100, "Checking for DLL updates...")
 
         # Check all DLLs for updates concurrently
@@ -644,8 +892,15 @@ async def initialize_dll_cache_async(progress_callback=None):
     # Set initialized flag with lock for thread safety
     with _cache_init_lock:
         _cache_initialized = True
-    initialize_dll_paths()
-    update_latest_dll_versions_from_cache()
+    # Resolving paths stats ~30 files and reading versions PE-parses them:
+    # blocking work, so it runs on a worker. allow_download=False: every
+    # manifest DLL that was missing was already attempted above, so a second,
+    # blocking attempt per name would only stall startup when offline.
+    def _resolve_paths_and_versions() -> None:
+        initialize_dll_paths(allow_download=False)
+        update_latest_dll_versions_from_cache()
+
+    await anyio.to_thread.run_sync(_resolve_paths_and_versions, limiter=thread_io)
 
     await report_progress(100, 100, "DLL cache initialized")
 

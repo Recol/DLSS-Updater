@@ -3,6 +3,7 @@ import shutil
 import threading
 import sys
 import logging
+import uuid
 import anyio
 from .concurrency_limiters import thread_cpu, thread_io
 from pathlib import Path
@@ -168,74 +169,178 @@ def parse_version(version_string):
     return result
 
 
-def get_dll_version(dll_path):
-    """
-    Extract version from a DLL file using pefile.
+_DLL_VERSION_CACHE_MAX = 4096
+_MISSING = object()
 
-    Uses fast_load=True and only parses the resource directory for better performance.
-    Results are cached based on file path and modification time.
 
-    Thread-safe for free-threading (Python 3.14+).
+def _pefile_file_version(dll_path) -> str | None:
+    """Read the StringFileInfo FileVersion with pefile (portable, pure Python).
+
+    Mirrors the historical behaviour exactly: every StringTable is visited and
+    the LAST FileVersion seen wins; the value is normalised to dot form.
     """
     import pefile  # Deferred import for faster startup
 
+    pe = None
     try:
-        # Get file modification time for cache invalidation
-        path_obj = Path(dll_path)
-        path_str = str(path_obj)
-        mtime = path_obj.stat().st_mtime
-        cache_key = (path_str, mtime)
+        # Pass the path (not data=): pefile mmaps it instead of reading
+        # 20-70MB into the Python heap.
+        pe = pefile.PE(str(dll_path), fast_load=True)
+        # Only parse the resource directory (where version info lives)
+        pe.parse_data_directories(
+            directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_RESOURCE']]
+        )
 
-        # Check cache first (thread-safe read)
+        version_str = None
+        if hasattr(pe, 'FileInfo') and pe.FileInfo:
+            for fileinfo in pe.FileInfo:
+                for entry in fileinfo:
+                    if hasattr(entry, "StringTable"):
+                        for st in entry.StringTable:
+                            for key, value in st.entries.items():
+                                if key == b"FileVersion":
+                                    raw_version = value.decode("utf-8").strip()
+                                    version_str = normalize_version_string(raw_version)
+                                    break
+        return version_str
+    finally:
+        # CRITICAL: Close PE object to release mmap and file handle
+        if pe is not None:
+            pe.close()
+
+
+# --- Windows fast path -------------------------------------------------------
+# version.dll maps only the resource section through the loader instead of
+# parsing the PE in Python. It is used only when it is unambiguous (exactly one
+# translation, and that translation's FileVersion string exists); anything else
+# returns None and the caller falls back to pefile, which is the reference.
+_win_version_api = None
+_win_version_api_lock = threading.Lock()
+
+
+def _load_win_version_api():
+    global _win_version_api
+    if _win_version_api is not None:
+        return _win_version_api or None
+    with _win_version_api_lock:
+        if _win_version_api is None:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                lib = ctypes.WinDLL("version", use_last_error=True)
+                size_fn = lib.GetFileVersionInfoSizeExW
+                size_fn.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+                size_fn.restype = wintypes.DWORD
+                info_fn = lib.GetFileVersionInfoExW
+                info_fn.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.DWORD,
+                                    wintypes.DWORD, ctypes.c_void_p]
+                info_fn.restype = wintypes.BOOL
+                query_fn = lib.VerQueryValueW
+                query_fn.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                     ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+                query_fn.restype = wintypes.BOOL
+                _win_version_api = (ctypes, wintypes, size_fn, info_fn, query_fn)
+            except Exception as e:  # pragma: no cover - non-Windows / stripped system
+                logger.debug(f"version.dll unavailable, using pefile only: {e}")
+                _win_version_api = False
+    return _win_version_api or None
+
+
+# FILE_VER_GET_NEUTRAL: binary info from the language-neutral file. Game DLLs
+# never have MUI satellites, so this only matters for system files.
+_FILE_VER_GET_NEUTRAL = 0x02
+
+
+def _win_file_version(path_str: str) -> str | None:
+    """FileVersion via GetFileVersionInfoExW/VerQueryValueW, or None if unsure."""
+    api = _load_win_version_api()
+    if api is None:
+        return None
+    ctypes, wintypes, size_fn, info_fn, query_fn = api
+
+    handle = wintypes.DWORD(0)
+    size = size_fn(_FILE_VER_GET_NEUTRAL, path_str, ctypes.byref(handle))
+    if not size:
+        return None
+    buf = ctypes.create_string_buffer(size)
+    if not info_fn(_FILE_VER_GET_NEUTRAL, path_str, 0, size, buf):
+        return None
+
+    ptr = ctypes.c_void_p()
+    length = wintypes.UINT(0)
+    if not query_fn(buf, "\\VarFileInfo\\Translation", ctypes.byref(ptr), ctypes.byref(length)):
+        return None
+    # Each translation is a (WORD lang, WORD codepage) pair. More than one
+    # means several StringTables, where pefile's "last one wins" rule could
+    # pick a different table than we would - let pefile decide.
+    if length.value != 4 or not ptr.value:
+        return None
+    lang, codepage = ctypes.cast(ptr, ctypes.POINTER(wintypes.WORD * 2)).contents
+
+    sub_block = f"\\StringFileInfo\\{lang:04x}{codepage:04x}\\FileVersion"
+    ptr = ctypes.c_void_p()
+    length = wintypes.UINT(0)
+    if not query_fn(buf, sub_block, ctypes.byref(ptr), ctypes.byref(length)):
+        return None
+    if not ptr.value or not length.value:
+        return None
+    raw = ctypes.wstring_at(ptr.value)
+    return normalize_version_string(raw.strip())
+
+
+_USE_WIN_VERSION_API = sys.platform == "win32"
+
+
+def get_dll_version(dll_path):
+    """
+    Extract the FileVersion string from a DLL.
+
+    Results are cached on ``(path, st_mtime_ns, st_size)`` - a replaced file
+    always differs in at least one of those - so repeat lookups cost one
+    ``stat()``. Cache hits are lock-free; only inserts/evictions take the lock.
+
+    On Windows the version.dll API is tried first and pefile is the fallback
+    (and the reference: the fast path declines whenever it could disagree).
+    Linux always uses pefile.
+
+    Thread-safe for free-threading (Python 3.14+).
+    """
+    try:
+        path_str = str(dll_path)
+        st = os.stat(path_str)
+        cache_key = (path_str, st.st_mtime_ns, st.st_size)
+
+        cached = _dll_version_cache.get(cache_key, _MISSING)
+        if cached is not _MISSING:
+            # Refresh recency when the lock is free (LRU-ish); never wait for it.
+            if _dll_version_cache_lock.acquire(blocking=False):
+                try:
+                    if cache_key in _dll_version_cache:
+                        _dll_version_cache[cache_key] = _dll_version_cache.pop(cache_key)
+                finally:
+                    _dll_version_cache_lock.release()
+            return cached
+
+        version_str = None
+        if _USE_WIN_VERSION_API:
+            try:
+                version_str = _win_file_version(path_str)
+            except Exception as e:
+                logger.debug(f"version.dll lookup failed for {path_str}: {e}")
+                version_str = None
+        if version_str is None:
+            version_str = _pefile_file_version(path_str)
+
         with _dll_version_cache_lock:
-            if cache_key in _dll_version_cache:
-                return _dll_version_cache[cache_key]
+            _dll_version_cache[cache_key] = version_str
+            if len(_dll_version_cache) > _DLL_VERSION_CACHE_MAX:
+                # Evict the least recently used quarter (dict order = recency).
+                evict = len(_dll_version_cache) - (_DLL_VERSION_CACHE_MAX * 3) // 4
+                for key in list(_dll_version_cache.keys())[:evict]:
+                    del _dll_version_cache[key]
 
-        # Not in cache, parse the DLL (outside lock to avoid blocking)
-        # CRITICAL: Use file path instead of data= to avoid loading entire DLL into memory
-        # pefile uses memory mapping when given a path, which is much more efficient
-        pe = None
-        try:
-            # Pass file path directly - pefile will use mmap internally
-            # This avoids loading 20-50MB per DLL into Python's heap
-            pe = pefile.PE(dll_path, fast_load=True)
-
-            # Only parse the resource directory (where version info lives)
-            pe.parse_data_directories(
-                directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_RESOURCE']]
-            )
-
-            version_str = None
-            if hasattr(pe, 'FileInfo') and pe.FileInfo:
-                for fileinfo in pe.FileInfo:
-                    for entry in fileinfo:
-                        if hasattr(entry, "StringTable"):
-                            for st in entry.StringTable:
-                                for key, value in st.entries.items():
-                                    if key == b"FileVersion":
-                                        raw_version = value.decode("utf-8").strip()
-                                        # Normalize version to dot-separated format
-                                        # PE files often use commas (310,4,0,0) but we want dots
-                                        version_str = normalize_version_string(raw_version)
-                                        break
-
-            # Cache the result (thread-safe write)
-            with _dll_version_cache_lock:
-                _dll_version_cache[cache_key] = version_str
-
-                # Limit cache size to prevent memory bloat
-                if len(_dll_version_cache) > 256:
-                    # Remove oldest entries (simple FIFO)
-                    keys_to_remove = list(_dll_version_cache.keys())[:128]
-                    for key in keys_to_remove:
-                        del _dll_version_cache[key]
-
-            return version_str
-
-        finally:
-            # CRITICAL: Close PE object to release mmap and file handle
-            if pe is not None:
-                pe.close()
+        return version_str
 
     except Exception as e:
         logger.error(f"Error reading version from {dll_path}: {e}")
@@ -259,6 +364,108 @@ def remove_read_only(file_path):
 
 def restore_permissions(file_path, original_permissions):
     os.chmod(file_path, original_permissions)
+
+
+def _remove_quietly(path) -> None:
+    """Best-effort delete (clearing read-only first); never raises."""
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning(f"Could not remove temporary file {path}: {e}")
+
+
+def _sibling_temp(path: Path) -> Path:
+    """A unique temp name next to ``path`` (same directory => same volume, so
+    os.replace is a metadata-only rename). Unique per call so two workers that
+    target the same file can never write into each other's temp."""
+    return path.with_name(f"{path.name}.{uuid.uuid4().hex[:12]}.dlssu-tmp")
+
+
+def replace_file_atomically(source_path, target_path, original_permissions: int | None = None) -> None:
+    """Put a copy of ``source_path`` at ``target_path`` atomically.
+
+    The bytes go to a sibling temp file first (shutil.copy2 - CopyFile2 on
+    Windows, copy_file_range/sendfile on Linux, so no Python-side buffering),
+    then ``os.replace`` swaps it in. Until that rename the target is never
+    touched, so any failure leaves the original DLL exactly as it was; the temp
+    file is removed on every failure path. Raises on failure.
+
+    ``original_permissions`` (an ``st_mode``) is re-applied to the new file
+    best-effort: by then the new DLL is in place, so a chmod failure is logged
+    rather than treated as a failed update.
+
+    The caller must have cleared a read-only attribute on the target first
+    (``remove_read_only``): Windows refuses to replace a read-only file.
+    """
+    target = Path(target_path)
+    tmp = _sibling_temp(target)
+    try:
+        shutil.copy2(source_path, tmp)
+        os.replace(tmp, target)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+    if original_permissions is not None:
+        try:
+            restore_permissions(target, original_permissions)
+        except OSError as e:
+            logger.warning(f"Could not restore permissions on {target}: {e}")
+
+
+def _same_file(a, b) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def detach_backup(target_path, backup_path) -> None:
+    """Give a hard-linked backup its own copy if the update never replaced the target.
+
+    ``create_backup(..., link=True)`` makes the backup a hard link: zero bytes
+    copied, and correct as soon as ``replace_file_atomically`` swaps a new file
+    in under the target's name (the link then holds the only copy of the old
+    data). If the update is skipped or fails before that swap, both names still
+    share one file - a later in-place write to the game's DLL would silently
+    change the "backup", and restoring would copy a file onto itself. This
+    breaks the link by writing a real copy over the backup name. No-op when the
+    two are already separate files or either is missing. Never raises.
+    """
+    if not backup_path:
+        return
+    backup = Path(backup_path)
+    if not _same_file(target_path, backup):
+        return
+    tmp = _sibling_temp(backup)
+    shared_mode = None
+    try:
+        shutil.copy2(target_path, tmp)
+        # copy2 carries a read-only attribute across; a copy backup is always
+        # writable, so match that.
+        os.chmod(tmp, stat.S_IWRITE | stat.S_IREAD)
+        # Windows will not replace a read-only name. The attribute is shared
+        # with the live DLL, so clear it for the swap and put it back after.
+        mode = os.stat(backup).st_mode
+        if not mode & stat.S_IWRITE:
+            shared_mode = mode
+            os.chmod(backup, stat.S_IWRITE | stat.S_IREAD)
+        os.replace(tmp, backup)
+        logger.debug(f"[BACKUP] Detached hard-linked backup {backup.name}")
+    except Exception as e:
+        _remove_quietly(tmp)
+        logger.warning(f"[BACKUP] Could not detach hard-linked backup {backup}: {e}")
+    finally:
+        if shared_mode is not None:
+            try:
+                os.chmod(target_path, shared_mode)
+            except OSError:
+                pass
 
 
 def _debug_log_locking_process(file_path):
@@ -384,7 +591,42 @@ def record_update_history_sync(dll_path, from_version, to_version, success):
         # Don't fail update if history recording fails
 
 
-def create_backup(dll_path):
+def _has_free_space(directory, required: int) -> bool:
+    """Disk-space pre-flight. An unreadable free-space figure is not fatal."""
+    try:
+        free = shutil.disk_usage(directory).free
+    except Exception as e:
+        logger.warning(f"[BACKUP] Could not check disk space: {e}")
+        return True
+    if free < required:
+        logger.error(
+            f"[BACKUP] Insufficient disk space. "
+            f"Available: {free / (1024**2):.1f}MB, "
+            f"Required: {required / (1024**2):.1f}MB"
+        )
+        return False
+    logger.debug(f"[BACKUP] Disk space check passed. Available: {free / (1024**2):.1f}MB")
+    return True
+
+
+def create_backup(dll_path, *, link: bool = False):
+    """Back ``dll_path`` up to ``<name>.dlsss`` next to it.
+
+    ``link=True`` is for callers that will then REPLACE the target with
+    ``replace_file_atomically`` (a rename over the name, never an in-place
+    write): the backup is made as a hard link, which copies no data, and the
+    original stays in place and untouched. Once the new DLL is renamed over the
+    target, the link is the sole holder of the old bytes - a real backup. A
+    caller whose update does not reach that rename must call
+    ``detach_backup()`` so the two names stop sharing a file. Where hard links
+    are unsupported (FAT/exFAT, some network shares) this falls back to a copy.
+
+    The original must stay in place during backup (rather than being renamed
+    away) because backup metadata is recorded by reading the original's version,
+    and because the high-performance pipeline backs everything up before it
+    writes anything, so a cancel between the two leaves every game intact.
+    """
+    dll_path = Path(dll_path)
     backup_path = dll_path.with_suffix(".dlsss")
     try:
         logger.info(f"[BACKUP] Attempting to create backup at: {backup_path}")
@@ -394,24 +636,16 @@ def create_backup(dll_path):
             logger.error(f"[BACKUP] No write permission to directory: {dll_path.parent}")
             return None
 
-        # Pre-flight check 2: Verify sufficient disk space (need 2x DLL size for safety)
+        # Pre-flight check 2: free space. A copy backup needs the DLL's size for
+        # the backup plus the same again for the incoming DLL; a linked backup
+        # costs nothing, so only the incoming DLL's temp file needs room.
         try:
             dll_size = dll_path.stat().st_size
-            disk_stat = shutil.disk_usage(dll_path.parent)
-            required_space = dll_size * 2
-
-            if disk_stat.free < required_space:
-                logger.error(
-                    f"[BACKUP] Insufficient disk space. "
-                    f"Available: {disk_stat.free / (1024**2):.1f}MB, "
-                    f"Required: {required_space / (1024**2):.1f}MB"
-                )
-                return None
-
-            logger.debug(f"[BACKUP] Disk space check passed. Available: {disk_stat.free / (1024**2):.1f}MB")
-        except Exception as e:
-            logger.warning(f"[BACKUP] Could not check disk space: {e}")
-            # Continue anyway - not critical
+        except OSError as e:
+            logger.warning(f"[BACKUP] Could not stat {dll_path}: {e}")
+            dll_size = 0
+        if not _has_free_space(dll_path.parent, dll_size if link else dll_size * 2):
+            return None
 
         # Remove old backup if exists
         if backup_path.exists():
@@ -432,8 +666,20 @@ def create_backup(dll_path):
             logger.warning(f"[BACKUP] Could not set directory permissions: {e}")
             # Continue anyway - not always critical
 
-        # Perform backup copy
-        shutil.copy2(dll_path, backup_path)
+        linked = False
+        if link:
+            try:
+                os.link(dll_path, backup_path)
+                linked = True
+            except OSError as e:
+                # No hard links on this volume (FAT/exFAT, some shares) or the
+                # link was refused: fall back to a real copy, which needs room.
+                logger.debug(f"[BACKUP] Hard link unavailable ({e}); copying instead")
+                if not _has_free_space(dll_path.parent, dll_size * 2):
+                    return None
+
+        if not linked:
+            shutil.copy2(dll_path, backup_path)
 
         # Verification 1: Check backup file exists
         if not backup_path.exists():
@@ -463,11 +709,16 @@ def create_backup(dll_path):
             logger.warning(f"[BACKUP] Could not verify backup size: {e}")
             # Continue anyway - file exists at least
 
-        # Set backup file permissions
-        try:
-            os.chmod(backup_path, stat.S_IWRITE | stat.S_IREAD)
-        except Exception as e:
-            logger.warning(f"[BACKUP] Could not set backup file permissions: {e}")
+        # Set backup file permissions. Skipped for a hard link: the mode (and
+        # the Windows read-only attribute) belongs to the file, not the name, so
+        # it would also change the live DLL. The update path clears read-only
+        # on that shared file before replacing it, which leaves the backup
+        # writable just as this chmod would.
+        if not linked:
+            try:
+                os.chmod(backup_path, stat.S_IWRITE | stat.S_IREAD)
+            except Exception as e:
+                logger.warning(f"[BACKUP] Could not set backup file permissions: {e}")
 
         logger.info(f"[BACKUP] Successfully created and verified backup at: {backup_path}")
 
@@ -573,54 +824,82 @@ def update_dll(dll_path, latest_dll_path):
 
         backup_path = None
         if config_manager.get_backup_preference():
-            backup_path = create_backup(dll_path)
+            backup_path = create_backup(dll_path, link=True)
             if not backup_path:
                 logger.error(f"Failed to create backup for {dll_path}")
                 return ProcessedDLLResult(success=False, dll_type=dll_type)
         else:
             logger.info(f"Backup creation disabled by user preference for {dll_path}")
 
-        remove_read_only(dll_path)
-
-        try:
-            os.remove(dll_path)
-            shutil.copyfile(latest_dll_path, dll_path)
-            restore_permissions(dll_path, original_permissions)
-
-            # Verify update
-            new_version = get_dll_version(dll_path)
-            if new_version == latest_version:
-                logger.info(
-                    f"Successfully updated {dll_path} from version {existing_version} to {latest_version}."
-                )
-                # Record successful update in database
-                record_update_history_sync(dll_path, existing_version, latest_version, True)
-                # Attach post-update version to the active backup for rollback detection
-                from dlss_updater.backup_manager import record_post_update_version_sync
-                record_post_update_version_sync(dll_path, latest_version)
-                return ProcessedDLLResult(success=True, backup_path=str(backup_path), dll_type=dll_type)
-            else:
-                logger.error(
-                    f"Version verification failed - Expected: {latest_version}, Got: {new_version}"
-                )
-                # Record failed update in database
-                record_update_history_sync(dll_path, existing_version, latest_version, False)
-                return ProcessedDLLResult(success=False, backup_path=str(backup_path), dll_type=dll_type)
-
-        except Exception as e:
-            logger.error(f"File update operation failed: {e}")
-            if backup_path and backup_path.exists():
-                try:
-                    shutil.copyfile(backup_path, dll_path)
-                    logger.info("Restored backup after failed update")
-                except Exception as restore_error:
-                    logger.error(f"Failed to restore backup: {restore_error}")
-            return ProcessedDLLResult(success=False, backup_path=str(backup_path), dll_type=dll_type)
+        return _install_and_verify(
+            latest_dll_path, dll_path, original_permissions, backup_path,
+            existing_version, latest_version, dll_type,
+        )
 
     except Exception as e:
         logger.error(f"Error updating {dll_path}: {e}")
-        restore_permissions(dll_path, original_permissions)
+        _restore_permissions_quietly(dll_path, original_permissions)
         return ProcessedDLLResult(success=False, dll_type=dll_type)
+
+
+def _restore_permissions_quietly(path, mode) -> None:
+    try:
+        if Path(path).exists():
+            restore_permissions(path, mode)
+    except OSError as e:
+        logger.warning(f"Could not restore permissions on {path}: {e}")
+
+
+def _install_and_verify(
+    latest_dll_path: Path,
+    dll_path: Path,
+    original_permissions: int,
+    backup_path,
+    existing_version,
+    latest_version,
+    dll_type: str,
+    *,
+    record_history: bool = True,
+) -> ProcessedDLLResult:
+    """Swap the new DLL in atomically, verify it, and record the outcome.
+
+    Shared tail of the update functions. The target is replaced with
+    ``replace_file_atomically``, so a failed write leaves the original in
+    place (no restore-from-backup copy needed); the backup is detached from
+    the target in that case (see ``detach_backup``).
+    """
+    try:
+        if Path(dll_path).exists():
+            remove_read_only(dll_path)
+        replace_file_atomically(latest_dll_path, dll_path, original_permissions)
+    except Exception as e:
+        logger.error(f"File update operation failed: {e}")
+        _restore_permissions_quietly(dll_path, original_permissions)
+        detach_backup(dll_path, backup_path)
+        return ProcessedDLLResult(success=False, backup_path=str(backup_path), dll_type=dll_type)
+
+    # The new DLL is in place from here on: nothing below may roll it back.
+    new_version = get_dll_version(dll_path)
+    if new_version == latest_version:
+        logger.info(
+            f"Successfully updated {dll_path} from version {existing_version or 'N/A'} to {latest_version}."
+        )
+        if record_history:
+            record_update_history_sync(dll_path, existing_version, latest_version, True)
+            try:
+                # Attach post-update version to the active backup for rollback detection
+                from dlss_updater.backup_manager import record_post_update_version_sync
+                record_post_update_version_sync(dll_path, latest_version)
+            except Exception as e:
+                logger.warning(f"Failed to record post-update version: {e}")
+        return ProcessedDLLResult(success=True, backup_path=str(backup_path), dll_type=dll_type)
+
+    logger.error(
+        f"Version verification failed - Expected: {latest_version}, Got: {new_version}"
+    )
+    if record_history:
+        record_update_history_sync(dll_path, existing_version, latest_version, False)
+    return ProcessedDLLResult(success=False, backup_path=str(backup_path), dll_type=dll_type)
 
 
 def update_dll_with_backup(dll_path, latest_dll_path, pre_created_backup_path=None):
@@ -693,11 +972,16 @@ def update_dll_with_backup(dll_path, latest_dll_path, pre_created_backup_path=No
             )
             return ProcessedDLLResult(success=False, dll_type=dll_type)
 
+        # Lock check before any backup (matches update_dll): a locked target is
+        # left exactly as found and a retry doesn't leave a second backup.
+        if is_file_in_use(str(dll_path)):
+            return _locked_result(dll_path, dll_type)
+
         # Use pre-created backup path if provided, otherwise create backup conditionally
         backup_path = pre_created_backup_path
         if not backup_path:
             if config_manager.get_backup_preference():
-                backup_path = create_backup(dll_path)
+                backup_path = create_backup(dll_path, link=True)
                 if not backup_path:
                     logger.error(f"Failed to create backup for {dll_path}")
                     return ProcessedDLLResult(success=False, dll_type=dll_type)
@@ -710,56 +994,20 @@ def update_dll_with_backup(dll_path, latest_dll_path, pre_created_backup_path=No
                 logger.error(f"Pre-created backup does not exist: {backup_path}")
                 # Try to create a new backup if backups are enabled
                 if config_manager.get_backup_preference():
-                    backup_path = create_backup(dll_path)
+                    backup_path = create_backup(dll_path, link=True)
                     if not backup_path:
                         return ProcessedDLLResult(success=False, dll_type=dll_type)
                 else:
                     backup_path = None
 
-        remove_read_only(dll_path)
-
-        if is_file_in_use(str(dll_path)):
-            restore_permissions(dll_path, original_permissions)
-            return _locked_result(dll_path, dll_type)
-
-        try:
-            os.remove(dll_path)
-            shutil.copyfile(latest_dll_path, dll_path)
-            restore_permissions(dll_path, original_permissions)
-
-            # Verify update
-            new_version = get_dll_version(dll_path)
-            if new_version == latest_version:
-                logger.info(
-                    f"Successfully updated {dll_path} from version {existing_version} to {latest_version}."
-                )
-                # Record successful update in database
-                record_update_history_sync(dll_path, existing_version, latest_version, True)
-                # Attach post-update version to the active backup for rollback detection
-                from dlss_updater.backup_manager import record_post_update_version_sync
-                record_post_update_version_sync(dll_path, latest_version)
-                return ProcessedDLLResult(success=True, backup_path=str(backup_path), dll_type=dll_type)
-            else:
-                logger.error(
-                    f"Version verification failed - Expected: {latest_version}, Got: {new_version}"
-                )
-                # Record failed update in database
-                record_update_history_sync(dll_path, existing_version, latest_version, False)
-                return ProcessedDLLResult(success=False, backup_path=str(backup_path), dll_type=dll_type)
-
-        except Exception as e:
-            logger.error(f"File update operation failed: {e}")
-            if backup_path and backup_path.exists():
-                try:
-                    shutil.copyfile(backup_path, dll_path)
-                    logger.info("Restored backup after failed update")
-                except Exception as restore_error:
-                    logger.error(f"Failed to restore backup: {restore_error}")
-            return ProcessedDLLResult(success=False, backup_path=str(backup_path), dll_type=dll_type)
+        return _install_and_verify(
+            latest_dll_path, dll_path, original_permissions, backup_path,
+            existing_version, latest_version, dll_type,
+        )
 
     except Exception as e:
         logger.error(f"Error updating {dll_path}: {e}")
-        restore_permissions(dll_path, original_permissions)
+        _restore_permissions_quietly(dll_path, original_permissions)
         return ProcessedDLLResult(success=False, dll_type=dll_type)
 
 
@@ -870,12 +1118,16 @@ def update_fsr4_dll_with_rename(source_dll_path, target_dll_path, latest_dll_pat
             logger.error(f"Error: No write permission to the directory: {target_dll_path.parent}")
             return ProcessedDLLResult(success=False, dll_type=dll_type)
 
+        # Lock check before any backup, so a locked target is left as found.
+        if target_dll_path.exists() and is_file_in_use(str(target_dll_path)):
+            return _locked_result(target_dll_path, dll_type)
+
         # Handle backup creation for target DLL (if it exists)
         backup_path = pre_created_backup_path
         if target_dll_path.exists():
             if not backup_path:
                 if config_manager.get_backup_preference():
-                    backup_path = create_backup(target_dll_path)
+                    backup_path = create_backup(target_dll_path, link=True)
                     if not backup_path:
                         logger.error(f"Failed to create backup for {target_dll_path}")
                         return ProcessedDLLResult(success=False, dll_type=dll_type)
@@ -888,51 +1140,21 @@ def update_fsr4_dll_with_rename(source_dll_path, target_dll_path, latest_dll_pat
                     logger.error(f"Pre-created backup does not exist: {backup_path}")
                     # Try to create a new backup if backups are enabled
                     if config_manager.get_backup_preference():
-                        backup_path = create_backup(target_dll_path)
+                        backup_path = create_backup(target_dll_path, link=True)
                         if not backup_path:
                             return ProcessedDLLResult(success=False, dll_type=dll_type)
                     else:
                         backup_path = None
 
-        # Remove read-only attribute if target exists
-        if target_dll_path.exists():
-            remove_read_only(target_dll_path)
-
-            if is_file_in_use(str(target_dll_path)):
-                restore_permissions(target_dll_path, original_permissions)
-                return _locked_result(target_dll_path, dll_type)
-
-        try:
-            # Remove existing file if it exists
-            if target_dll_path.exists():
-                os.remove(target_dll_path)
-            
-            # Copy the source DLL to the target location (this performs the rename)
-            shutil.copyfile(latest_dll_path, target_dll_path)
-            restore_permissions(target_dll_path, original_permissions)
-
-            # Verify update
-            new_version = get_dll_version(target_dll_path)
-            if new_version == latest_version:
-                logger.info(f"Successfully updated {target_dll_path} from version {existing_version or 'N/A'} to {latest_version} (FSR4 rename)")
-                return ProcessedDLLResult(success=True, backup_path=str(backup_path), dll_type=dll_type)
-            else:
-                logger.error(f"Version verification failed - Expected: {latest_version}, Got: {new_version}")
-                return ProcessedDLLResult(success=False, backup_path=str(backup_path), dll_type=dll_type)
-
-        except Exception as e:
-            logger.error(f"File update operation failed: {e}")
-            # Restore backup if update failed
-            if backup_path and backup_path.exists() and target_dll_path.exists():
-                try:
-                    shutil.copyfile(backup_path, target_dll_path)
-                    logger.info("Restored backup after failed FSR4 update")
-                except Exception as restore_error:
-                    logger.error(f"Failed to restore backup: {restore_error}")
-            return ProcessedDLLResult(success=False, backup_path=str(backup_path), dll_type=dll_type)
+        # Copying to the target name performs the rename; replace_file_atomically
+        # also covers a target that doesn't exist yet. FSR4 renames never
+        # recorded update history, so that stays off here.
+        return _install_and_verify(
+            latest_dll_path, target_dll_path, original_permissions, backup_path,
+            existing_version, latest_version, dll_type, record_history=False,
+        )
 
     except Exception as e:
         logger.error(f"Error updating FSR4 DLL {target_dll_path}: {e}")
-        if target_dll_path.exists():
-            restore_permissions(target_dll_path, original_permissions)
+        _restore_permissions_quietly(target_dll_path, original_permissions)
         return ProcessedDLLResult(success=False, dll_type=dll_type)

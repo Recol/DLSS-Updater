@@ -16,11 +16,10 @@ Performance Architecture:
 Thread Safety:
 - All operations are async-safe
 - Uses threading.Lock for free-threaded Python 3.14 compatibility
-- Connection pooling via DatabaseManager
+- Database access goes through DatabaseManager's thread-local sqlite3 connections
 
-Library Versions (December 2025):
-- aiosqlite 0.22.0+ (async SQLite)
-- rapidfuzz 3.12.0+ (optional, fuzzy matching)
+Library Versions (checked 2026-12-20):
+- rapidfuzz 3.14.7 (optional, fuzzy matching)
 """
 
 import re
@@ -100,14 +99,25 @@ class SearchCacheEntry:
 # In-Memory Search Index
 # =============================================================================
 
+class _IndexedGame(msgspec.Struct, frozen=True, gc=False):
+    """A game with its match keys precomputed once at index-build time."""
+    game: Game
+    normalized: str
+    tokens: tuple[str, ...]
+
+
 class GameSearchIndex:
     """
     In-memory search index for fast game lookups.
 
-    Uses a combination of:
+    Uses:
     - Normalized name hash map for O(1) exact matches
-    - Prefix tree (trie) for prefix matching
-    - Inverted index for word-based substring matching
+    - Per-game precomputed (normalized name, tokens), so a query scans plain
+      strings instead of re-lowercasing and re-tokenizing every name
+
+    Building is one pass with one small allocation per game. (The former
+    prefix and word indexes were dropped: the word index was never read, and
+    every prefix-index hit was re-derived by the scan with the same score.)
 
     Thread-safe for free-threaded Python 3.14.
     """
@@ -118,14 +128,12 @@ class GameSearchIndex:
         # Hash map: normalized_name -> Game
         self._exact_index: dict[str, Game] = {}
 
-        # Prefix index: prefix -> list of (normalized_name, Game)
-        self._prefix_index: dict[str, list[tuple[str, Game]]] = {}
-
-        # Word index: word -> list of (normalized_name, Game)
-        self._word_index: dict[str, list[tuple[str, Game]]] = {}
-
         # Launcher filter index: launcher -> list of Game
         self._launcher_index: dict[str, list[Game]] = {}
+
+        # Precomputed entries, all games and per launcher
+        self._entries: list[_IndexedGame] = []
+        self._launcher_entries: dict[str, list[_IndexedGame]] = {}
 
         # All games list for full iteration when needed
         self._all_games: list[Game] = []
@@ -146,44 +154,39 @@ class GameSearchIndex:
         """
         Build the search index from games data.
 
-        This is O(n) where n is total games and runs once on load.
+        This is O(n) where n is total games and runs once on load. The
+        per-game work is done before taking the lock, so searches on other
+        threads are only blocked for the final swap.
 
         Args:
             games_by_launcher: Games grouped by launcher from database
         """
+        exact_index: dict[str, Game] = {}
+        launcher_index: dict[str, list[Game]] = {}
+        launcher_entries: dict[str, list[_IndexedGame]] = {}
+        entries: list[_IndexedGame] = []
+        all_games: list[Game] = []
+
+        for launcher, games in games_by_launcher.items():
+            launcher_index[launcher] = games
+            bucket: list[_IndexedGame] = []
+            for game in games:
+                normalized = self._normalize(game.name)
+                entry = _IndexedGame(game, normalized, tuple(self._tokenize(game.name)))
+                bucket.append(entry)
+                exact_index[normalized] = game
+            launcher_entries[launcher] = bucket
+            entries.extend(bucket)
+            all_games.extend(games)
+
         with self._lock:
-            # Clear existing indexes
-            self._exact_index.clear()
-            self._prefix_index.clear()
-            self._word_index.clear()
-            self._launcher_index.clear()
-            self._all_games.clear()
-
-            for launcher, games in games_by_launcher.items():
-                self._launcher_index[launcher] = games
-
-                for game in games:
-                    self._all_games.append(game)
-                    normalized = self._normalize(game.name)
-
-                    # Exact match index
-                    self._exact_index[normalized] = game
-
-                    # Prefix index (first 1-5 chars)
-                    for i in range(1, min(6, len(normalized) + 1)):
-                        prefix = normalized[:i]
-                        if prefix not in self._prefix_index:
-                            self._prefix_index[prefix] = []
-                        self._prefix_index[prefix].append((normalized, game))
-
-                    # Word index
-                    for word in self._tokenize(game.name):
-                        if word not in self._word_index:
-                            self._word_index[word] = []
-                        self._word_index[word].append((normalized, game))
-
+            self._exact_index = exact_index
+            self._launcher_index = launcher_index
+            self._launcher_entries = launcher_entries
+            self._entries = entries
+            self._all_games = all_games
             self._is_built = True
-            logger.info(f"Search index built: {len(self._all_games)} games indexed")
+        logger.info(f"Search index built: {len(all_games)} games indexed")
 
     def search(
         self,
@@ -199,6 +202,7 @@ class GameSearchIndex:
         2. Prefix match (score 90-99 based on length)
         3. Word match (score 70-89 based on word position)
         4. Substring match (score 50-69)
+        5. Multi-word match (all query words prefix some name word)
 
         Args:
             query: Search query string
@@ -217,14 +221,11 @@ class GameSearchIndex:
         results: dict[int, SearchResult] = {}  # game_id -> SearchResult
 
         with self._lock:
-            # Filter by launcher if specified. The exact/prefix indexes are
-            # global, so when a launcher filter is active we constrain index
-            # hits with an allowed-id set built from the launcher's games.
             if launcher:
-                candidate_games = self._launcher_index.get(launcher, [])
-                allowed_ids: set[int] | None = {g.id for g in candidate_games}
+                candidates = self._launcher_entries.get(launcher, [])
+                allowed_ids: set[int] | None = {e.game.id for e in candidates}
             else:
-                candidate_games = self._all_games
+                candidates = self._entries
                 allowed_ids = None  # no filter
 
             # --- Tier 1: exact match via O(1) hash index ---
@@ -236,76 +237,44 @@ class GameSearchIndex:
                     game=exact_game, score=100.0, match_type="exact"
                 )
 
-            # --- Tier 2: prefix match via prefix index ---
-            # The index buckets names by their first 1-5 chars; the bucket for
-            # the query's first (up to 5) chars is a SUPERSET of every prefix
-            # match, so filtering it with a real startswith() reproduces exactly
-            # the prefix tier (score 90-99) the scan below would compute.
-            prefix_bucket = self._prefix_index.get(query_normalized[:5], ())
-            for norm_name, game in prefix_bucket:
+            # --- Scored scan for every other tier ---
+            for entry in candidates:
+                game = entry.game
                 if game.id in results:
                     continue
-                if allowed_ids is not None and game.id not in allowed_ids:
-                    continue
-                if norm_name == query_normalized:
-                    continue  # exact - handled above (or by the scan for dup-normalized names)
-                if norm_name.startswith(query_normalized):
-                    match_ratio = len(query_normalized) / len(norm_name)
-                    results[game.id] = SearchResult(
-                        game=game, score=90.0 + (match_ratio * 9.0), match_type="prefix"
-                    )
-
-            # --- Tier 3+: scored scan for word / substring / multi-word tiers ---
-            # Games already resolved as exact/prefix above are skipped to preserve
-            # their scores; every other candidate is scored exactly as before (its
-            # exact/prefix branches are naturally False), so ranking is unchanged.
-            for game in candidate_games:
-                if game.id in results:
-                    continue
-                game_normalized = self._normalize(game.name)
+                game_normalized = entry.normalized
                 score = 0.0
                 match_type = ""
 
-                # 1. Exact match
                 if game_normalized == query_normalized:
                     score = 100.0
                     match_type = "exact"
-
-                # 2. Prefix match
                 elif game_normalized.startswith(query_normalized):
                     # Score based on how much of the name matches
                     match_ratio = len(query_normalized) / len(game_normalized)
                     score = 90.0 + (match_ratio * 9.0)  # 90-99
                     match_type = "prefix"
-
-                # 3. Word match (any word starts with query)
-                elif not match_type:
-                    game_words = self._tokenize(game.name)
-                    for i, word in enumerate(game_words):
+                else:
+                    # Word match (any word starts with query); earlier words score higher
+                    for i, word in enumerate(entry.tokens):
                         if word.startswith(query_normalized):
-                            # Earlier words score higher
-                            position_bonus = max(0, 19 - (i * 5))
-                            score = 70.0 + position_bonus
+                            score = 70.0 + max(0, 19 - (i * 5))
                             match_type = "word"
                             break
 
-                # 4. Substring match
+                # Substring match
                 if not match_type and query_normalized in game_normalized:
-                    # Score based on position and length ratio
                     pos = game_normalized.find(query_normalized)
-                    position_score = max(0, 19 - (pos * 2))  # Earlier = better
-                    score = 50.0 + position_score
+                    score = 50.0 + max(0, 19 - (pos * 2))  # Earlier = better
                     match_type = "substring"
 
-                # 5. Multi-word match (all query words appear somewhere)
+                # Multi-word match (all query words appear somewhere)
                 if not match_type and len(query_words) > 1:
-                    game_words_set = set(self._tokenize(game.name))
-                    matching_words = sum(
-                        1 for qw in query_words
-                        if any(gw.startswith(qw) for gw in game_words_set)
-                    )
-                    if matching_words == len(query_words):
-                        score = 40.0 + (matching_words * 5)
+                    if all(
+                        any(gw.startswith(qw) for gw in entry.tokens)
+                        for qw in query_words
+                    ):
+                        score = 40.0 + (len(query_words) * 5)
                         match_type = "multi_word"
 
                 if score > 0:
@@ -337,11 +306,11 @@ class GameSearchIndex:
     def clear(self):
         """Clear the search index."""
         with self._lock:
-            self._exact_index.clear()
-            self._prefix_index.clear()
-            self._word_index.clear()
-            self._launcher_index.clear()
-            self._all_games.clear()
+            self._exact_index = {}
+            self._launcher_index = {}
+            self._launcher_entries = {}
+            self._entries = []
+            self._all_games = []
             self._is_built = False
 
 
@@ -471,7 +440,6 @@ class GameSearchService:
 
         # Fuzzy matching support (optional)
         self._fuzzy_enabled = False
-        self._fuzzy_scorer = None
         self._init_fuzzy()
 
         # Database manager reference (lazy loaded)
@@ -483,10 +451,9 @@ class GameSearchService:
     def _init_fuzzy(self):
         """Initialize fuzzy matching if rapidfuzz is available."""
         try:
-            from rapidfuzz import fuzz
-            self._fuzzy_scorer = fuzz.WRatio
+            import rapidfuzz  # noqa: F401
             self._fuzzy_enabled = True
-            logger.info("Fuzzy matching enabled (rapidfuzz 3.12.0+)")
+            logger.info("Fuzzy matching enabled (rapidfuzz)")
         except ImportError:
             self._fuzzy_enabled = False
             logger.info("Fuzzy matching disabled (rapidfuzz not installed)")
@@ -633,24 +600,26 @@ class GameSearchService:
         if not self._fuzzy_enabled:
             return []
 
-        from rapidfuzz import process
+        from rapidfuzz import fuzz, process, utils
 
         games = self._index.get_all_games(launcher)
         if not games:
             return []
 
-        # Create choices dict: name -> game
-        choices = {g.name: g for g in games}
-
-        # Use rapidfuzz's process.extract for batch matching.
-        # partial() binds the kwargs since anyio.to_thread.run_sync only
-        # forwards positional args to the target callable.
+        # Choices as a LIST, mapped back by index: a name-keyed dict collapsed
+        # every game sharing a name (same title on two launchers) into one.
+        # utils.default_process lowercases and strips punctuation on both sides;
+        # rapidfuzz applies no processor by default since 3.0, so matching was
+        # case-sensitive. partial() binds the kwargs since anyio.to_thread.run_sync
+        # only forwards positional args to the target callable.
+        names = [g.name for g in games]
         matches = await anyio.to_thread.run_sync(
             partial(
                 process.extract,
                 query,
-                list(choices.keys()),
-                scorer=self._fuzzy_scorer,
+                names,
+                scorer=fuzz.WRatio,
+                processor=utils.default_process,
                 limit=limit,
                 score_cutoff=threshold,
             ),
@@ -658,10 +627,9 @@ class GameSearchService:
         )
 
         results = []
-        for name, score, _ in matches:
-            game = choices[name]
+        for _name, score, index in matches:
             results.append(SearchResult(
-                game=game,
+                game=games[index],
                 score=score * 0.5,  # Scale down fuzzy scores (max 50)
                 match_type="fuzzy"
             ))

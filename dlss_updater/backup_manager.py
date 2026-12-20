@@ -12,10 +12,19 @@ from pathlib import Path
 
 from dlss_updater.logger import setup_logger
 from dlss_updater.database import db_manager
+from dlss_updater.models import DLLBackup
 from dlss_updater.concurrency_limiters import io_heavy, thread_io
 from dlss_updater.constants import DLL_GROUPS
 
 logger = setup_logger()
+
+
+def _is_same_file(a: Path, b: Path) -> bool:
+    """True when both names point at one file (a hard-linked backup)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 async def async_copy2(src: Path, dst: Path, chunk_size: int = 65536) -> None:
@@ -43,6 +52,10 @@ def record_backup_metadata_sync(dll_path: Path, backup_path: Path) -> int | None
 
     Use this when calling from sync code running in a thread pool.
 
+    The file I/O (version read, size) happens first; the DLL lookup, retiring
+    the previous active backups and the insert then run in ONE transaction
+    (``db_manager.record_backup_sync``) instead of three.
+
     Args:
         dll_path: Path to original DLL
         backup_path: Path to backup file
@@ -51,30 +64,19 @@ def record_backup_metadata_sync(dll_path: Path, backup_path: Path) -> int | None
         Backup ID if successful, None otherwise
     """
     try:
-        # Use sync database methods directly
-        game_dll = db_manager._get_game_dll_by_path(str(dll_path))
-
-        if not game_dll:
-            logger.warning(f"No game DLL record found for {dll_path}, cannot record backup metadata")
-            return None
-
-        # Mark old backups inactive
-        db_manager._mark_old_backups_inactive(game_dll.id)
-
         # Get DLL version
         from dlss_updater.updater import get_dll_version
         version = get_dll_version(dll_path)
 
         # Get backup file size
-        backup_size = backup_path.stat().st_size if backup_path.exists() else 0
+        try:
+            backup_size = backup_path.stat().st_size
+        except OSError:
+            backup_size = 0
 
-        # Insert backup record
-        backup_id = db_manager._insert_backup({
-            'game_dll_id': game_dll.id,
-            'backup_path': str(backup_path),
-            'original_version': version,
-            'backup_size': backup_size
-        })
+        backup_id = db_manager.record_backup_sync(
+            str(dll_path), str(backup_path), version, backup_size
+        )
 
         if backup_id:
             logger.info(f"Recorded backup metadata for {dll_path.name} (backup_id: {backup_id})")
@@ -118,34 +120,23 @@ async def record_backup_metadata(dll_path: Path, backup_path: Path) -> int | Non
         Backup ID if successful, None otherwise
     """
     try:
-        # Get game DLL record
-        game_dll = await db_manager.get_game_dll_by_path(str(dll_path))
-
-        if not game_dll:
-            logger.warning(f"No game DLL record found for {dll_path}, cannot record backup metadata")
-            return None
-
-        # Mark all existing backups for this DLL as inactive before creating a new one
-        await db_manager.mark_old_backups_inactive(game_dll.id)
-
         # Get DLL version asynchronously (avoids blocking event loop)
         from dlss_updater.updater import get_dll_version_async
         version = await get_dll_version_async(dll_path)
 
         # Get backup file size (run in thread pool to avoid blocking)
-        if backup_path.exists():
+        try:
             stat_result = await anyio.to_thread.run_sync(backup_path.stat, limiter=thread_io)
             backup_size = stat_result.st_size
-        else:
+        except OSError:
             backup_size = 0
 
-        # Insert backup record
-        backup_id = await db_manager.insert_backup({
-            'game_dll_id': game_dll.id,
-            'backup_path': str(backup_path),
-            'original_version': version,
-            'backup_size': backup_size
-        })
+        # Lookup + retire previous active backups + insert, in one transaction.
+        backup_id = await anyio.to_thread.run_sync(
+            db_manager.record_backup_sync,
+            str(dll_path), str(backup_path), version, backup_size,
+            limiter=thread_io,
+        )
 
         if backup_id:
             logger.info(f"Recorded backup metadata for {dll_path.name} (backup_id: {backup_id})")
@@ -201,19 +192,26 @@ async def _remove_added_dll(backup) -> tuple[bool, str]:
     return True, f"Removed {dll_path.name} (added by DLSS Updater)"
 
 
-async def restore_dll_from_backup(backup_id: int) -> tuple[bool, str]:
+async def restore_dll_from_backup(
+    backup_id: int, *, prefetched: DLLBackup | None = None
+) -> tuple[bool, str]:
     """
     Restore a DLL from backup
 
     Args:
         backup_id: Database ID of the backup to restore
+        prefetched: The backup's record, when the caller already loaded it in
+            a batch (restore_group_for_game); skips the per-id lookup.
 
     Returns:
         Tuple of (success: bool, message: str)
     """
     try:
         # Get backup metadata
-        backup = await db_manager.get_backup_by_id(backup_id)
+        if prefetched is not None and prefetched.id == backup_id:
+            backup = prefetched
+        else:
+            backup = await db_manager.get_backup_by_id(backup_id)
 
         if not backup:
             return False, "Backup not found in database"
@@ -245,6 +243,18 @@ async def restore_dll_from_backup(backup_id: int) -> tuple[bool, str]:
         # Validate DLL file exists
         if not dll_path.exists():
             return False, f"Current DLL not found: {dll_path}"
+
+        # A hard-linked backup (updater.create_backup(link=True)) whose update
+        # never reached the atomic replace - e.g. the app died in between -
+        # still shares one file with the live DLL. The game is therefore
+        # already on the backed-up bytes: copying would fail with
+        # SameFileError, so just record the restore.
+        if await anyio.to_thread.run_sync(_is_same_file, backup_path, dll_path, limiter=thread_io):
+            from dlss_updater.updater import get_dll_version_async
+            logger.info(f"{dll_path.name} already matches its backup (hard link); recording restore")
+            await db_manager.update_game_dll_version(game_dll.id, await get_dll_version_async(dll_path))
+            await db_manager.mark_backup_restored(backup_id)
+            return True, f"Successfully restored {dll_path.name} to version {backup.original_version or 'unknown'}"
 
         # Check if file is in use (use async version to avoid blocking event loop)
         from dlss_updater.updater import is_file_in_use_async
@@ -494,7 +504,16 @@ async def validate_backup(backup_id: int) -> tuple[bool, str]:
     try:
         # Get backup metadata
         backup = await db_manager.get_backup_by_id(backup_id)
+        return await _validate_backup_record(backup_id, backup)
 
+    except Exception as e:
+        logger.error(f"Error validating backup: {e}", exc_info=True)
+        return False, f"Error validating backup: {str(e)}"
+
+
+async def _validate_backup_record(backup_id: int, backup: DLLBackup | None) -> tuple[bool, str]:
+    """Validation body of :func:`validate_backup`, for an already-loaded record."""
+    try:
         if not backup:
             return False, "Backup not found in database"
 
@@ -548,9 +567,18 @@ async def validate_backups_batch(
 
     results: dict[int, tuple[bool, str]] = {}
 
+    # One query for every record instead of one get_backup_by_id per id.
+    try:
+        records = await anyio.to_thread.run_sync(
+            db_manager.get_backups_by_ids_sync, list(backup_ids), limiter=thread_io
+        )
+    except Exception as e:
+        logger.error(f"Error loading backups for validation: {e}", exc_info=True)
+        return {bid: (False, f"Error validating backup: {str(e)}") for bid in backup_ids}
+
     async def bounded_validate(backup_id: int) -> None:
         async with limiter:
-            results[backup_id] = await validate_backup(backup_id)
+            results[backup_id] = await _validate_backup_record(backup_id, records.get(backup_id))
 
     # Run all validations with bounded concurrency
     async with anyio.create_task_group() as tg:
@@ -623,7 +651,12 @@ async def restore_group_for_game(
         async def bounded_restore(index: int, backup) -> None:
             """Perform a single restore operation with limiter-bounded concurrency."""
             async with io_heavy:
-                success, message = await restore_dll_from_backup(backup.id)
+                if isinstance(backup, DLLBackup):
+                    # get_backups_grouped_by_dll_type already returned the full
+                    # record (was_added included): no per-backup re-fetch by id.
+                    success, message = await restore_dll_from_backup(backup.id, prefetched=backup)
+                else:
+                    success, message = await restore_dll_from_backup(backup.id)
                 results[index] = {
                     'dll_filename': backup.dll_filename,
                     'success': str(success),  # Convert to string for consistent Dict[str, str]

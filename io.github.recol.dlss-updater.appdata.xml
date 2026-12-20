@@ -64,6 +64,20 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="5.3.0" date="2026-12-20">
+      <description>
+        <p>Performance release: faster scans, safer updates and a lighter Games page</p>
+        <ul>
+          <li>Rescans are much faster: only DLLs whose size or modified time changed are read again, and Steam games are matched to their store pages from library data the scan has already read</li>
+          <li>Updating is safer and lighter: new DLLs are written to a temporary file and swapped in with a single rename, so a failed write never leaves a game half-updated, and backups on the same drive are hard links that copy no data</li>
+          <li>The Games page is lighter: each game card has less than half as many controls, menus are built only when opened, and large libraries load in growing batches</li>
+          <li>The database reuses one connection per worker thread, keeps its query statistics up to date, and refreshes the Steam app list in one step while search keeps working</li>
+          <li>The Edit display search answers the first letters you type faster</li>
+          <li>Update checks reuse the cached copy when nothing has changed on the server, and DLL downloads retry on network errors</li>
+          <li>Steam artwork is decoded at a reduced size before resizing, and the log panel only builds the rows on screen</li>
+        </ul>
+      </description>
+    </release>
     <release version="5.2.1" date="2026-12-03">
       <description>
         <p>Maintenance release: framework, runtime and library updates</p>

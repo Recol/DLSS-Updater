@@ -46,19 +46,6 @@ except Exception:
     # well be fine, and failing here would be worse than the problem.
     pass
 
-# Install faster event loop based on platform (must be done before any asyncio usage)
-if sys.platform == 'win32':
-    try:
-        import winloop
-        winloop.install()
-    except ImportError:
-        pass  # winloop not installed, use default event loop
-elif sys.platform == 'linux':
-    try:
-        import uvloop
-        uvloop.install()
-    except ImportError:
-        pass  # uvloop not installed, use default event loop
 
 import asyncio
 import logging
@@ -72,6 +59,55 @@ from dlss_updater.utils import check_dependencies, is_admin, run_as_admin  # Adm
 from dlss_updater.platform_utils import IS_WINDOWS, IS_LINUX
 from dlss_updater.ui_flet.views.main_view import MainView
 from dlss_updater.task_registry import register_task
+
+
+def _fast_loop_factory():
+    """winloop (Windows) / uvloop (Linux) loop factory, or None for asyncio's.
+
+    Passed to ``asyncio.run(..., loop_factory=...)``. This replaces
+    ``winloop.install()`` / ``uvloop.install()``, which go through the event
+    loop *policy* API - deprecated since Python 3.14 and removed in 3.16.
+    Nothing in the app creates loops outside the main one (no new_event_loop()
+    calls), so a factory for the main loop covers everything install() did.
+    """
+    try:
+        if sys.platform == 'win32':
+            import winloop
+            return winloop.new_event_loop
+        if sys.platform == 'linux':
+            import uvloop
+            return uvloop.new_event_loop
+    except ImportError:
+        pass  # not installed: use the default event loop
+    return None
+
+
+def _run_flet_app(main_coro_fn) -> None:
+    """Equivalent of ``ft.run(main)`` that runs on the fast event loop.
+
+    ``ft.run`` (flet 1.1.4, flet/app.py) only applies FLET_LOG_LEVEL, handles
+    pyodide/ASGI export (neither applies to a desktop build) and coerces enum
+    arguments we don't pass, then calls ``asyncio.run(run_async(...))``. So
+    this replicates the logging step and calls ``ft.run_async`` directly with
+    our loop factory. Anything unexpected about that shape falls back to
+    ``ft.run`` rather than risk not starting.
+    """
+    loop_factory = _fast_loop_factory()
+    run_async = getattr(ft, "run_async", None)
+    if loop_factory is None or run_async is None:
+        ft.run(main_coro_fn)
+        return
+
+    try:
+        import flet.app as _flet_app
+
+        configure_logging = getattr(_flet_app, "__configure_logging_from_env", None)
+        if callable(configure_logging):
+            configure_logging()
+    except Exception:
+        pass
+
+    asyncio.run(run_async(main_coro_fn), loop_factory=loop_factory)
 
 
 def ensure_flet_directories():
@@ -548,7 +584,7 @@ if __name__ == "__main__":
     from dlss_updater.desktop_identity import configure_desktop_identity
     configure_desktop_identity()
 
-    # Launch Flet app with async main - uses ft.run() for Flet 0.80.4+
+    # Launch Flet app with async main on winloop/uvloop (see _run_flet_app)
     #
     # Anything that escapes here happened before or during UI startup, so there
     # is no window to report it in and a windowed build has nowhere to print a
@@ -556,7 +592,7 @@ if __name__ == "__main__":
     # the Flet client download failed on a fresh machine and the app died
     # silently. Log it, then say so in a dialog the user can actually read.
     try:
-        ft.run(main)
+        _run_flet_app(main)
     except Exception as startup_error:
         # setup_logger() has already run in check_prerequisites(), so this
         # resolves to the configured logger. Fetched here rather than relying

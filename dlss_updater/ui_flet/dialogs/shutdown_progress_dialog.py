@@ -43,7 +43,7 @@ class ShutdownProgressDialog:
     STEP_DESCRIPTIONS = {
         1: "Cancelling background tasks...",
         2: "Closing Games view...",
-        3: "Stopping cache manager...",
+        3: "Releasing caches...",
         4: "Shutting down search service...",
         5: "Closing network connections...",
         6: "Closing database...",

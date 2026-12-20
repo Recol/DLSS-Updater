@@ -1,3 +1,38 @@
+Version 5.3.0:
+Changed:
+  - Rescans are much faster. The app remembers each DLL's size and modified
+    time and only re-reads the version of files that changed, and reading a
+    version on Windows now uses the system's own version lookup (about 8x
+    faster than before, with the old parser kept as a fallback).
+  - Steam games are matched to their store pages from the library data the
+    scan has already read, instead of re-reading every Steam manifest once per
+    game.
+  - Scanning no longer runs folder and registry checks on the UI thread, and
+    no longer starts a thread pool inside each scan thread.
+  - Updating is lighter on memory and disk. New DLLs are copied by the system
+    into a temporary file and swapped in with a single rename, so a failed
+    write never leaves a game half-updated. Backups on the same drive are made
+    as hard links, which copy no data; drives without hard link support still
+    get a full copy.
+  - The Games page is lighter: each game card now has about 60 controls
+    instead of 145, menus are built only when opened, switching launcher tabs
+    no longer re-hides every card, returning to the page no longer replays the
+    card animation, and large libraries load in growing batches.
+  - The database keeps one connection per worker thread instead of opening a
+    new one for each query, records a backup in a single transaction, keeps
+    its query statistics up to date, and refreshes the Steam app list in one
+    atomic step (searches keep working while it refreshes).
+  - The Edit display search answers the first letters you type faster: the
+    Steam name index now keeps 2- and 3-letter prefix indexes. Existing
+    installs rebuild it once at startup (under a second for ~270K apps).
+  - The log panel only builds the rows that are on screen.
+  - Checks for app updates and for the DLL list reuse the cached copy when
+    nothing has changed on the server, and DLL downloads retry on network
+    errors.
+  - Steam artwork is decoded at a reduced size before resizing, and no longer
+    tries a second server when the artwork simply doesn't exist.
+  - Removed two unused libraries (aiosqlite, aiofiles).
+
 Version 5.2.1:
 Changed:
   - Updated the UI framework (Flet) from 1.0.5 to 1.1.4, built on Flutter

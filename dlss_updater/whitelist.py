@@ -6,7 +6,6 @@ import aiohttp
 import anyio
 from dlss_updater.logger import setup_logger
 from dlss_updater.config import config_manager
-from dlss_updater.concurrency_limiters import io_extreme
 
 logger = setup_logger()
 
@@ -53,18 +52,22 @@ async def _get_lock() -> anyio.Lock:
 async def fetch_whitelist_async() -> set:
     """Fetch whitelist from remote URL using aiohttp (non-blocking)"""
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                WHITELIST_URL,
-                timeout=aiohttp.ClientTimeout(total=10)
-            ) as response:
-                if response.status != 200:
-                    logger.error(f"Failed to fetch whitelist: HTTP {response.status}")
-                    return set()
+        # Reuse the app-wide pooled session (dll_repository) rather than a
+        # throwaway ClientSession: no extra connector/TLS handshake per fetch.
+        from dlss_updater.dll_repository import get_http_session
 
-                csv_data = StringIO(await response.text())
-                reader = csv.reader(csv_data)
-                return set(row[0].strip() for row in reader if row and row[0].strip())
+        session = await get_http_session()
+        async with session.get(
+            WHITELIST_URL,
+            timeout=aiohttp.ClientTimeout(total=10)
+        ) as response:
+            if response.status != 200:
+                logger.error(f"Failed to fetch whitelist: HTTP {response.status}")
+                return set()
+
+            csv_data = StringIO(await response.text())
+            reader = csv.reader(csv_data)
+            return set(row[0].strip() for row in reader if row and row[0].strip())
 
     except TimeoutError:
         logger.error("Timeout fetching whitelist")
@@ -141,10 +144,14 @@ async def is_whitelisted(game_path):
     Check if a game path matches any whitelisted games.
     Uses launcher pattern detection to find the actual game name.
     """
-    logger.debug(f"Checking game against whitelist: {game_path}")
-
-    # Awaited only to guarantee initialization; the lookup below uses the index.
+    # Awaited only to guarantee initialization; the lookup uses the index.
     await get_whitelist()
+    return _is_whitelisted_sync(game_path)
+
+
+def _is_whitelisted_sync(game_path) -> bool:
+    """In-memory core of :func:`is_whitelisted` (whitelist already loaded)."""
+    logger.debug(f"Checking game against whitelist: {game_path}")
 
     # Extract path components using pathlib
     path_parts = list(Path(game_path).parts)
@@ -247,33 +254,26 @@ def get_all_blacklisted_games():
     return list(get_whitelist_sync())
 
 
-async def check_whitelist_batch(game_paths, max_concurrent: int = None):
-    """Check multiple game paths against whitelist in parallel with maximum concurrency.
+async def check_whitelist_batch(game_paths, max_concurrent: int | None = None):
+    """Check multiple game paths against the whitelist.
+
+    Each check is an O(1) in-memory index lookup, so this is a plain loop after
+    a single initialization await - spawning a task per path cost far more than
+    the lookup itself.
 
     Args:
         game_paths: Iterable of game paths to check
-        max_concurrent: Maximum concurrent checks (default: IO_EXTREME for in-memory ops)
+        max_concurrent: Unused; retained for API compatibility.
 
     Returns:
         Dict mapping path to whitelist status (True = whitelisted/blacklisted)
     """
-    # max_concurrent retained for API compatibility; concurrency is now bounded
-    # by the shared io_extreme limiter (sized from Concurrency.IO_EXTREME) - these
-    # checks are mostly in-memory string operations.
-    game_paths = list(game_paths)
-    check_results: list = [None] * len(game_paths)
-
-    async def bounded_check(i, path):
-        async with io_extreme:
-            try:
-                check_results[i] = (path, await is_whitelisted(path))
-            except Exception as e:
-                logger.error(f"Error checking whitelist for {path}: {e}")
-                check_results[i] = (path, False)
-
-    # Run all checks with bounded concurrency
-    async with anyio.create_task_group() as tg:
-        for i, path in enumerate(game_paths):
-            tg.start_soon(bounded_check, i, path)
-
-    return dict(r for r in check_results if r is not None)
+    await get_whitelist()
+    results: dict = {}
+    for path in game_paths:
+        try:
+            results[path] = _is_whitelisted_sync(path)
+        except Exception as e:
+            logger.error(f"Error checking whitelist for {path}: {e}")
+            results[path] = False
+    return results

@@ -1,4 +1,7 @@
 import sys
+from pathlib import Path
+
+import anyio
 import msgspec
 import aiohttp
 from packaging import version
@@ -65,24 +68,82 @@ def find_platform_asset(release: dict) -> dict | None:
     return None
 
 
+def _release_cache_paths() -> tuple[Path, Path]:
+    """Where the last release payload and its HTTP validators are kept."""
+    from dlss_updater.platform_utils import APP_CONFIG_DIR
+
+    base = Path(APP_CONFIG_DIR) / "http_cache"
+    return base / "latest_release.json", base / "latest_release.meta.json"
+
+
+def _read_cached_release(body_path: Path) -> bytes | None:
+    try:
+        return body_path.read_bytes()
+    except OSError:
+        return None
+
+
+def _store_release(body_path: Path, meta_path: Path, body: bytes, validators) -> None:
+    from dlss_updater.dll_repository import store_with_validators
+
+    body_path.parent.mkdir(parents=True, exist_ok=True)
+    store_with_validators(body_path, meta_path, body, validators)
+
+
 async def fetch_latest_release() -> dict | None:
-    """Fetch the latest release payload from the GitHub API, or None on failure."""
+    """Fetch the latest release payload from the GitHub API, or None on failure.
+
+    Conditional request: the ETag/Last-Modified of the last 200 are sent back,
+    and a 304 reuses the stored payload. GitHub does not count 304s against
+    the 60/hour unauthenticated rate limit, so repeated checks stay free.
+    """
     # Reuse the shared, connection-pooled aiohttp session rather than spinning
     # up (and tearing down) a fresh ClientSession per check. Do NOT close it
     # here - it is owned by dll_repository and lives for the app's lifetime; the
     # per-request timeout below still applies.
-    from dlss_updater.dll_repository import get_http_session
+    from dlss_updater.concurrency_limiters import thread_io
+    from dlss_updater.dll_repository import (
+        HttpValidators,
+        conditional_headers,
+        get_http_session,
+        read_validators,
+        validators_from_headers,
+    )
+
+    body_path, meta_path = _release_cache_paths()
+    cached_body = await anyio.to_thread.run_sync(_read_cached_release, body_path, limiter=thread_io)
+    validators = (
+        await anyio.to_thread.run_sync(read_validators, meta_path, limiter=thread_io)
+        if cached_body is not None else HttpValidators()
+    )
+
+    headers = {"Accept": "application/vnd.github.v3+json"}
+    headers.update(conditional_headers(validators))
 
     session = await get_http_session()
     async with session.get(
         GITHUB_API_URL,
         timeout=aiohttp.ClientTimeout(total=10),
-        headers={"Accept": "application/vnd.github.v3+json"},
+        headers=headers,
     ) as response:
+        if response.status == 304 and cached_body is not None:
+            logger.debug("Latest release unchanged (304), using cached payload")
+            return _json_decoder.decode(cached_body)
         if response.status != 200:
             logger.error(f"GitHub API returned status {response.status}")
             return None
-        return _json_decoder.decode(await response.read())
+        body = await response.read()
+        new_validators = validators_from_headers(response.headers)
+
+    release = _json_decoder.decode(body)
+    try:
+        await anyio.to_thread.run_sync(
+            _store_release, body_path, meta_path, body, new_validators, limiter=thread_io
+        )
+    except Exception as e:
+        # Caching is an optimisation; the check itself succeeded.
+        logger.debug(f"Could not cache latest release payload: {e}")
+    return release
 
 
 def is_newer_version(latest: str, current: str) -> bool:

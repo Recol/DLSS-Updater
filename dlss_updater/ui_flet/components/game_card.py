@@ -6,7 +6,6 @@ Individual game card with Steam image, DLL badges, and action buttons
 import asyncio
 import anyio
 from dlss_updater.concurrency_limiters import thread_io
-from typing import Any
 import flet as ft
 
 from dlss_updater.database import GameDLL
@@ -162,8 +161,9 @@ class GameCard(ThemeAwareMixin, ft.Card):
         self.dll_manifest = dll_manifest
 
         # Button references for loading state
-        self.update_button: ft.PopupMenuButton | None = None
-        self.restore_button: ft.PopupMenuButton | None = None
+        # Footer menu triggers: Containers whose tap opens the lazy menu (_open_menu).
+        self.update_button: ft.Container | None = None
+        self.restore_button: ft.Container | None = None
         self.ignore_button: ft.IconButton | None = None
         self.is_updating = False
 
@@ -438,7 +438,7 @@ class GameCard(ThemeAwareMixin, ft.Card):
 
         # ---- Hero artwork (bottom layer, fills the whole stack) ----
         # image_container is the swappable host (skeleton -> image) used by
-        # load_image()/ImageLoadCoordinator. It expands to fill its positioned
+        # set_image()/load_image(). It expands to fill its positioned
         # fill-box in the stack.
         # Artwork is painted via image_container.image (DecorationImage), swapped in
         # by set_image(), rather than a child ft.Image control — see HERO_ART_ALIGNMENT.
@@ -597,20 +597,19 @@ class GameCard(ThemeAwareMixin, ft.Card):
             ),
         )
 
-        # Kebab (⋮) reuses the SAME item builder as right-click (single source).
-        self.kebab_button = ft.PopupMenuButton(
-            content=ft.Container(
-                content=ft.Icon(ft.Icons.MORE_VERT, size=18, color=ft.Colors.WHITE),
-                bgcolor=ft.Colors.with_opacity(0.5, ft.Colors.BLACK),
-                padding=ft.Padding.all(5),
-                border_radius=8,
-            ),
+        # Kebab (⋮): a plain Container, not a PopupMenuButton. Every card menu
+        # (kebab, right-click, Update, Restore) is built only when it is opened
+        # and shown through the card's single ContextMenu (see _open_menu), so
+        # a card at rest carries no menu-item controls at all. on_tap_down (not
+        # on_click) because it carries the pointer position the menu opens at;
+        # Container gives it the click cursor too.
+        self.kebab_button = ft.Container(
+            content=ft.Icon(ft.Icons.MORE_VERT, size=18, color=ft.Colors.WHITE),
+            bgcolor=ft.Colors.with_opacity(0.5, ft.Colors.BLACK),
+            padding=ft.Padding.all(5),
+            border_radius=8,
             tooltip="More actions",
-            items=self._build_context_menu_items(),
-            popup_animation_style=ft.AnimationStyle(
-                duration=ft.Duration(milliseconds=180),
-                curve=ft.AnimationCurve.EASE_OUT,
-            ),
+            on_tap_down=self._on_kebab_tap,
         )
 
         # Corner action cluster is hidden at rest and fades in on card hover (see
@@ -796,10 +795,16 @@ class GameCard(ThemeAwareMixin, ft.Card):
             focusable=True,
             expand=True,
         )
+        # No items up front. secondary_items stays EMPTY on purpose: on a
+        # right-click with no items the client fires on_dismiss (button
+        # "secondary", item_count 0) instead of opening anything, and
+        # _on_context_menu_dismiss answers it by building the menu and opening
+        # it at the pointer. `items` is (re)filled per opening by _open_menu.
         self._context_menu = ft.ContextMenu(
             content=self._card_semantics,
             expand=True,
-            secondary_items=self._build_context_menu_items(),
+            on_select=self._on_context_menu_select,
+            on_dismiss=self._on_context_menu_dismiss,
         )
 
         # Card content layout. NOT wrapped in MergeSemantics: this subtree
@@ -938,10 +943,16 @@ class GameCard(ThemeAwareMixin, ft.Card):
             self._update_tech_version_visibility()
 
     def _build_context_menu_items(self) -> list[ft.PopupMenuItem]:
-        """Build right-click context menu items reflecting current card state.
+        """Build the card menu (kebab / right-click) from the card's CURRENT state.
 
-        Rebuilt whenever state changes (set_ignored / refresh_dlls /
-        refresh_restore_button) so disabled/enabled status stays accurate.
+        Called only when the menu is opened (see _open_menu), so it always
+        reflects the latest ignore / DLL / backup / theme state without being
+        rebuilt on every state change.
+
+        Each item is PopupMenuItem(content=<str>, icon=ft.Icon(...)): two
+        controls rather than four for a Row[Icon, Text]. The Icon stays an
+        explicit control (not a bare IconData) to keep the 16 px size and the
+        state tints.
         """
         is_dark = self._registry.is_dark
         primary = MD3Colors.get_primary(is_dark)
@@ -951,107 +962,44 @@ class GameCard(ThemeAwareMixin, ft.Card):
         has_outdated = self._check_for_updates()
         is_steam = self.game.launcher == "Steam" and self.game.effective_steam_app_id
 
+        def item(icon, label: str, on_click, color=None) -> ft.PopupMenuItem:
+            return ft.PopupMenuItem(
+                content=label,
+                icon=ft.Icon(icon, size=16, color=color),
+                on_click=on_click,
+            )
+
         items: list[ft.PopupMenuItem] = [
-            ft.PopupMenuItem(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.UPDATE, size=16, color=primary if has_outdated and not self.is_ignored else None),
-                        ft.Text("Update all DLLs", size=14),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
-                on_click=lambda e: self._on_update_group_selected("all"),
+            item(
+                ft.Icons.UPDATE, "Update all DLLs",
+                lambda e: self._on_update_group_selected("all"),
+                primary if has_outdated and not self.is_ignored else None,
             ),
-            ft.PopupMenuItem(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.RESTORE, size=16, color=success if self.has_backups else None),
-                        ft.Text("Restore from backup", size=14),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
-                on_click=lambda e: self._on_restore_group_selected("all"),
+            item(
+                ft.Icons.RESTORE, "Restore from backup",
+                lambda e: self._on_restore_group_selected("all"),
+                success if self.has_backups else None,
+            ),
+            ft.PopupMenuItem(),  # Divider
+            item(ft.Icons.FOLDER_OPEN, "Open folder", lambda e: self._on_open_folder()),
+            item(
+                ft.Icons.CONTENT_COPY,
+                "Copy path(s)" if len(self.all_paths) > 1 else "Copy path",
+                lambda e: self._page_ref.run_task(self._on_copy_path_clicked, None),
             ),
         ]
 
-        items.append(ft.PopupMenuItem())  # Divider
-
-        items.append(
-            ft.PopupMenuItem(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.FOLDER_OPEN, size=16),
-                        ft.Text("Open folder", size=14),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
-                on_click=lambda e: self._on_open_folder(),
-            )
-        )
-        items.append(
-            ft.PopupMenuItem(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.CONTENT_COPY, size=16),
-                        ft.Text("Copy path(s)" if len(self.all_paths) > 1 else "Copy path", size=14),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
-                on_click=lambda e: self._page_ref.run_task(self._on_copy_path_clicked, None),
-            )
-        )
-
         if is_steam:
-            items.append(
-                ft.PopupMenuItem(
-                    content=ft.Row(
-                        controls=[
-                            ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, size=16, color=primary),
-                            ft.Text("Launch via Steam", size=14),
-                        ],
-                        spacing=10,
-                        tight=True,
-                    ),
-                    on_click=self._launch_game,
-                )
-            )
+            items.append(item(ft.Icons.PLAY_ARROW_ROUNDED, "Launch via Steam", self._launch_game, primary))
 
         items.append(ft.PopupMenuItem())  # Divider
-
-        items.append(
-            ft.PopupMenuItem(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(
-                            ft.Icons.VISIBILITY if self.is_ignored else ft.Icons.VISIBILITY_OFF,
-                            size=16,
-                            color=warning,
-                        ),
-                        ft.Text("Unignore game" if self.is_ignored else "Ignore game", size=14),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
-                on_click=lambda e: self._on_ignore_clicked(None),
-            )
-        )
-        items.append(
-            ft.PopupMenuItem(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.EDIT, size=16),
-                        ft.Text("Edit display (image & name)", size=14),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
-                on_click=lambda e: self._on_resolve_clicked(None),
-            )
-        )
+        items.append(item(
+            ft.Icons.VISIBILITY if self.is_ignored else ft.Icons.VISIBILITY_OFF,
+            "Unignore game" if self.is_ignored else "Ignore game",
+            lambda e: self._on_ignore_clicked(None),
+            warning,
+        ))
+        items.append(item(ft.Icons.EDIT, "Edit display (image & name)", lambda e: self._on_resolve_clicked(None)))
 
         # Per-game DLSS preset override (Windows + NVIDIA only).
         try:
@@ -1060,32 +1008,62 @@ class GameCard(ThemeAwareMixin, ft.Card):
         except Exception:
             dlss_available = False
         if dlss_available:
-            items.append(
-                ft.PopupMenuItem(
-                    content=ft.Row(
-                        controls=[
-                            ft.Icon(ft.Icons.AUTO_AWESOME, size=16, color=primary),
-                            ft.Text("DLSS Settings", size=14),
-                        ],
-                        spacing=10,
-                        tight=True,
-                    ),
-                    on_click=lambda e: self._on_dlss_settings_clicked(),
-                )
-            )
+            items.append(item(ft.Icons.AUTO_AWESOME, "DLSS Settings", lambda e: self._on_dlss_settings_clicked(), primary))
 
         return items
 
-    def _refresh_context_menu(self) -> None:
-        """Rebuild context menu + kebab items to reflect current card state.
+    # ===== Lazy menus =====
+    #
+    # One ft.ContextMenu per card shows every menu the card has: the kebab, a
+    # right-click, and the footer's Update / Restore buttons. Its `items` are
+    # filled only at the moment a menu opens and cleared again when it closes,
+    # so the ~70-100 menu-item controls a card used to carry (two eager copies
+    # of the card menu plus the Update/Restore items) cost nothing until the
+    # user actually opens one. Items are shipped to the client in the same
+    # card update that applies the hover lock, BEFORE open() is invoked: the
+    # session sends patches and method calls over one ordered channel, so the
+    # client always has the items when it handles open(). (Populating items in
+    # an on_open handler would be too late — the PopupMenuButton pitfall.)
 
-        Both the right-click menu and the ⋮ kebab share the same item builder so
-        they stay a single source of truth.
-        """
-        if getattr(self, "_context_menu", None):
-            self._context_menu.secondary_items = self._build_context_menu_items()
-        if getattr(self, "kebab_button", None):
-            self.kebab_button.items = self._build_context_menu_items()
+    async def _open_menu(self, items: list[ft.PopupMenuItem], global_position=None) -> None:
+        """Show `items` through the card's ContextMenu at `global_position`."""
+        menu = getattr(self, "_context_menu", None)
+        if menu is None or not items:
+            return
+        menu.items = items
+        # Keep the footer expanded while the menu is up (opening it fires a
+        # spurious mouse-exit on card_body). This card update also ships `items`.
+        self._menu_open = True
+        self._apply_hover_visual_state()
+        try:
+            await menu.open(global_position=global_position)
+        except Exception as ex:  # Render box not ready / page closing
+            self.logger.debug(f"Card menu failed to open: {ex}")
+            self._close_menu()
+
+    def _close_menu(self) -> None:
+        """Drop the opened menu's items and release the hover lock (one card update)."""
+        menu = getattr(self, "_context_menu", None)
+        if menu is not None:
+            menu.items = []
+        self._menu_open = False
+        self._apply_hover_visual_state()
+
+    async def _on_kebab_tap(self, e) -> None:
+        await self._open_menu(self._build_context_menu_items(), getattr(e, "global_position", None))
+
+    async def _on_context_menu_dismiss(self, e) -> None:
+        """Right-click (no items configured) -> build and open; real dismissal -> close."""
+        if getattr(e, "button", None) == "secondary" and not getattr(e, "item_count", None):
+            await self._open_menu(self._build_context_menu_items(), getattr(e, "global_position", None))
+            return
+        self._close_menu()
+
+    def _on_context_menu_select(self, e) -> None:
+        # The item's own on_click is sent by the client before this event (the
+        # menu item's onTap runs before the route pops), so clearing the items
+        # here cannot swallow the selection.
+        self._close_menu()
 
     def _on_open_folder(self):
         """Open the game's install folder in the OS file explorer."""
@@ -1207,10 +1185,10 @@ class GameCard(ThemeAwareMixin, ft.Card):
                     break
         return sorted(list(groups_present))
 
-    def _create_update_popup_menu(self) -> ft.PopupMenuButton:
+    def _create_update_popup_menu(self) -> ft.Container:
         """Create popup menu button for selective DLL updates.
 
-        Menu items are populated upfront since Flet's on_open fires after rendering.
+        Items are built lazily when the menu opens (see _open_menu).
         """
         is_dark = self._registry.is_dark
         has_outdated = self._check_for_updates()
@@ -1260,7 +1238,9 @@ class GameCard(ThemeAwareMixin, ft.Card):
         )
         self.update_button_arrow = ft.Icon(ft.Icons.ARROW_DROP_DOWN, size=18, color=color)
 
-        return ft.PopupMenuButton(
+        # Menu items are built when the menu opens (_on_update_menu_tap), not
+        # here: an ink Container trigger replaces the eager PopupMenuButton.
+        return ft.Container(
             content=ft.Row(
                 controls=[
                     icon_cell,
@@ -1271,15 +1251,10 @@ class GameCard(ThemeAwareMixin, ft.Card):
                 tight=True,
             ),
             tooltip="Select DLLs to update" if has_outdated else "All DLLs are up to date",
-            items=self._build_update_menu_items(),
             disabled=not has_outdated,
-            on_open=self._on_menu_open,
-            on_select=self._on_menu_closed,
-            on_cancel=self._on_menu_closed,
-            popup_animation_style=ft.AnimationStyle(
-                duration=ft.Duration(milliseconds=180),
-                curve=ft.AnimationCurve.EASE_OUT,
-            ),
+            ink=True,
+            border_radius=8,
+            on_tap_down=self._on_update_menu_tap,
         )
 
     def _build_update_menu_items(self) -> list[ft.PopupMenuItem]:
@@ -1303,23 +1278,20 @@ class GameCard(ThemeAwareMixin, ft.Card):
             color = TechnologyColors.get_themed_color(group, is_dark)
             menu_items.append(
                 ft.PopupMenuItem(
-                    content=ft.Row(
-                        controls=[
-                            ft.Container(
-                                width=8,
-                                height=8,
-                                bgcolor=color,
-                                border_radius=4,
-                            ),
-                            ft.Text(f"Update {group}", size=14),
-                        ],
-                        spacing=8,
-                    ),
+                    content=f"Update {group}",
+                    # The technology colour dot sits in the icon slot (the
+                    # client lays out icon + 8 px + label, as the old Row did).
+                    icon=ft.Container(width=8, height=8, bgcolor=color, border_radius=4),
                     on_click=lambda e, g=group: self._on_update_group_selected(g),
                 )
             )
 
         return menu_items
+
+    async def _on_update_menu_tap(self, e) -> None:
+        if self.is_updating or self.is_ignored:
+            return
+        await self._open_menu(self._build_update_menu_items(), getattr(e, "global_position", None))
 
     def _on_update_group_selected(self, group: str):
         """Handle DLL group selection from popup menu"""
@@ -1329,10 +1301,10 @@ class GameCard(ThemeAwareMixin, ft.Card):
             # Pass both game and selected group
             self.on_update_callback(self.game, group)
 
-    def _create_restore_popup_menu(self) -> ft.PopupMenuButton:
+    def _create_restore_popup_menu(self) -> ft.Container:
         """Create popup menu button for selective DLL restore from backups.
 
-        Menu items are populated upfront since Flet's on_open fires after rendering.
+        Items are built lazily when the menu opens (see _open_menu).
         """
         is_dark = self._registry.is_dark
         disabled_color = MD3Colors.get_themed("text_tertiary", is_dark)
@@ -1370,28 +1342,16 @@ class GameCard(ThemeAwareMixin, ft.Card):
             tight=True,
         )
 
-        if not self.backup_groups:
-            # Disabled button if no backups (icon stays muted). No
-            # popup_animation_style here: a disabled menu can never open, so
-            # the style can never render — every other PopupMenuButton keeps it.
-            return ft.PopupMenuButton(
-                content=restore_content,
-                tooltip="No backups available",
-                items=[],
-                disabled=True,
-            )
-
-        return ft.PopupMenuButton(
+        # Disabled (icon stays muted) when there are no backups. Menu items are
+        # built when the menu opens (_on_restore_menu_tap).
+        has_backups = bool(self.backup_groups)
+        return ft.Container(
             content=restore_content,
-            tooltip="Restore DLLs from backup",
-            items=self._build_restore_menu_items(),
-            on_open=self._on_menu_open,
-            on_select=self._on_menu_closed,
-            on_cancel=self._on_menu_closed,
-            popup_animation_style=ft.AnimationStyle(
-                duration=ft.Duration(milliseconds=180),
-                curve=ft.AnimationCurve.EASE_OUT,
-            ),
+            tooltip="Restore DLLs from backup" if has_backups else "No backups available",
+            disabled=not has_backups,
+            ink=True,
+            border_radius=8,
+            on_tap_down=self._on_restore_menu_tap,
         )
 
     def _build_restore_menu_items(self) -> list[ft.PopupMenuItem]:
@@ -1414,18 +1374,18 @@ class GameCard(ThemeAwareMixin, ft.Card):
                 color = TechnologyColors.get_themed_color(group, is_dark)
                 menu_items.append(
                     ft.PopupMenuItem(
-                        content=ft.Row(
-                            controls=[
-                                ft.Container(width=8, height=8, bgcolor=color, border_radius=4),
-                                ft.Text(f"Restore {group} ({backup_count})", size=14),
-                            ],
-                            spacing=8,
-                        ),
+                        content=f"Restore {group} ({backup_count})",
+                        icon=ft.Container(width=8, height=8, bgcolor=color, border_radius=4),
                         on_click=lambda e, g=group: self._on_restore_group_selected(g),
                     )
                 )
 
         return menu_items
+
+    async def _on_restore_menu_tap(self, e) -> None:
+        if not self.backup_groups:
+            return
+        await self._open_menu(self._build_restore_menu_items(), getattr(e, "global_position", None))
 
     def _on_restore_group_selected(self, group: str):
         """Handle DLL group selection from restore popup menu"""
@@ -1605,15 +1565,15 @@ class GameCard(ThemeAwareMixin, ft.Card):
         )
         self.image_container.content = None
 
-    async def load_image(self, prefetched_path: str | None = None, coordinator: Any | None = None):
-        """Async load Steam image with fade-in animation.
+    async def load_image(self, prefetched_path: str | None = None):
+        """Async load Steam image with fade-in animation (single-card refresh path).
+
+        Bulk loading goes through GamesView's image queue instead, which sets
+        many cards' images and flushes them in one narrow update.
 
         Args:
             prefetched_path: Optional pre-fetched cached path from batch query.
                             If provided, skips database lookup for better performance.
-            coordinator: Optional ImageLoadCoordinator for batched UI updates.
-                        If provided, updates are batched for ~5x better performance.
-                        Falls back to direct _fade_in_image() if not provided.
         """
         # Prevent duplicate image loads
         if self._image_loaded:
@@ -1653,13 +1613,8 @@ class GameCard(ThemeAwareMixin, ft.Card):
                     self.logger.info(f"Successfully fetched image for {self.game.name}")
 
             if image_path:
-                if coordinator:
-                    # Batched update via coordinator (preferred for concurrent loading)
-                    await coordinator.schedule_image_update(self, image_path)
-                else:
-                    # Fallback: direct update (for single card refresh operations)
-                    await self._fade_in_image(image_path)
-                    self._image_loaded = True
+                await self._fade_in_image(image_path)
+                self._image_loaded = True
             else:
                 self.logger.debug(f"No image available for {self.game.name}")
 
@@ -1810,21 +1765,10 @@ class GameCard(ThemeAwareMixin, ft.Card):
             self.update_notification_dot.visible = self._check_for_updates() and not ignored
         if getattr(self, "hidden_chip", None):
             self.hidden_chip.visible = ignored
-        self._refresh_context_menu()
 
     def _on_hover(self, e):
         """Handle hover effect with multi-layer shadow and border glow"""
         self._is_hovering = e.data is True or e.data == "true"
-        self._apply_hover_visual_state()
-
-    def _on_menu_open(self, e):
-        """Keep footer expanded while popup is open (opening it fires a spurious mouse-exit)."""
-        self._menu_open = True
-        self._apply_hover_visual_state()
-
-    def _on_menu_closed(self, e):
-        """Resync to real hover state now that the popup is closed."""
-        self._menu_open = False
         self._apply_hover_visual_state()
 
     def _apply_hover_visual_state(self):
@@ -1978,7 +1922,6 @@ class GameCard(ThemeAwareMixin, ft.Card):
                 active_color = MD3Colors.get_warning(is_dark)
                 color = active_color if has_outdated else disabled_color
 
-                self.update_button.items = self._build_update_menu_items()
                 self.update_button.disabled = self.is_ignored or not has_outdated
                 self.update_button.tooltip = (
                     "Select DLLs to update" if has_outdated else "All DLLs are up to date"
@@ -1994,8 +1937,6 @@ class GameCard(ThemeAwareMixin, ft.Card):
                 # Show/hide the compact-state "needs update" dot.
                 if self.update_notification_dot is not None:
                     self.update_notification_dot.visible = has_outdated and not self.is_ignored
-
-            self._refresh_context_menu()
 
             if update and self._footer_row:
                 self._footer_row.update()
@@ -2020,7 +1961,6 @@ class GameCard(ThemeAwareMixin, ft.Card):
                 self.restore_button = new_restore_button
                 if update:
                     self.restore_button_wrapper.update()
-            self._refresh_context_menu()
 
     async def _on_copy_path_clicked(self, e):
         """Copy game path(s) to clipboard with snackbar confirmation"""
@@ -2102,14 +2042,8 @@ class GameCard(ThemeAwareMixin, ft.Card):
         if delay_ms > 0:
             await anyio.sleep(delay_ms / 1000)
 
-        # Rebuild menu items with new theme colors
-        if self.update_button:
-            self.update_button.items = self._build_update_menu_items()
-        if self.restore_button and not self.restore_button.disabled:
-            self.restore_button.items = self._build_restore_menu_items()
-
-        # Rebuild context menu items with new theme colors
-        self._refresh_context_menu()
+        # Menu items need no re-theming: every card menu is built from the
+        # current theme at the moment it opens (see _open_menu).
 
         # status_dot is state-colored (amber/green are fixed regardless of theme) —
         # only the neutral "No DLLs" case is themed, so it's handled here rather

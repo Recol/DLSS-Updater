@@ -727,8 +727,14 @@ class AsyncUpdateCoordinator:
                 return
 
             for game_dir, anchor_dll in sorted(targets):
-                plan = plan_fsr4_upgrade(
-                    game_dir, dict(LATEST_DLL_PATHS), anchor_dll=anchor_dll
+                # Planning stats/reads the game folder, PE-parses DLLs and may
+                # query the registry: blocking work that belongs on a bounded
+                # I/O worker, not the event loop.
+                plan = await anyio.to_thread.run_sync(
+                    lambda gd=game_dir, ad=anchor_dll: plan_fsr4_upgrade(
+                        gd, dict(LATEST_DLL_PATHS), anchor_dll=ad
+                    ),
+                    limiter=thread_io,
                 )
                 if not plan.is_actionable:
                     self.logger.info(f"FSR 4 skipped for {game_name}: {plan.skipped_reason}")

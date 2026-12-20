@@ -150,11 +150,22 @@ async def filter_accessible_paths(
         Tuple of (accessible_paths, skipped_info)
         skipped_info contains dicts with 'path', 'reason' keys
     """
+    # One worker-thread hop for the whole list (was one awaited hop per path).
+    return await anyio.to_thread.run_sync(
+        _filter_accessible_paths_sync, list(paths), collect_skipped, limiter=thread_io
+    )
+
+
+def _filter_accessible_paths_sync(
+    paths: list[Path],
+    collect_skipped: bool = True
+) -> tuple[list[Path], list[dict[str, str]]]:
+    """Synchronous core of :func:`filter_accessible_paths`."""
     accessible: list[Path] = []
     skipped: list[dict[str, str]] = []
 
     for path in paths:
-        if await can_write_path_async(path):
+        if can_write_path(path):
             accessible.append(path)
         elif collect_skipped:
             is_sys = is_system_path(path)
@@ -203,7 +214,15 @@ async def get_linux_steam_libraries(steam_path: Path) -> list[Path]:
     Returns:
         List of paths to steamapps/common directories.
     """
-    libraries = []
+    libraries = await anyio.to_thread.run_sync(
+        _linux_steam_libraries_sync, steam_path, limiter=thread_io
+    )
+    logger.info(f"Found {len(libraries)} Steam libraries on Linux")
+    return libraries
+
+
+def _linux_steam_libraries_sync(steam_path: Path) -> list[Path]:
+    """Synchronous core of :func:`get_linux_steam_libraries`."""
     library_file = steam_path / "steamapps" / "libraryfolders.vdf"
 
     def _parse_libraries() -> list[Path]:
@@ -232,14 +251,12 @@ async def get_linux_steam_libraries(steam_path: Path) -> list[Path]:
 
         return result
 
-    libraries = await anyio.to_thread.run_sync(_parse_libraries, limiter=thread_io)
+    libraries = _parse_libraries()
 
     # Always include default library
     default_lib = steam_path / "steamapps" / "common"
     if default_lib.exists() and default_lib not in libraries:
         libraries.insert(0, default_lib)
-
-    logger.info(f"Found {len(libraries)} Steam libraries on Linux")
     return libraries
 
 
@@ -258,11 +275,19 @@ async def get_proton_prefixes(steam_path: Path) -> list[Path]:
     Returns:
         List of paths to Proton prefix drive_c directories.
     """
-    prefixes = []
+    prefixes = await anyio.to_thread.run_sync(
+        _proton_prefixes_sync, steam_path, limiter=thread_io
+    )
+    logger.info(f"Found {len(prefixes)} Proton prefixes")
+    return prefixes
+
+
+def _proton_prefixes_sync(steam_path: Path) -> list[Path]:
+    """Synchronous core of :func:`get_proton_prefixes`."""
     compatdata_base = steam_path / "steamapps" / "compatdata"
 
     if not compatdata_base.exists():
-        return prefixes
+        return []
 
     def _find_prefixes() -> list[Path]:
         result = []
@@ -281,9 +306,7 @@ async def get_proton_prefixes(steam_path: Path) -> list[Path]:
             logger.warning(f"Error scanning Proton prefixes: {e}")
         return result
 
-    prefixes = await anyio.to_thread.run_sync(_find_prefixes, limiter=thread_io)
-    logger.info(f"Found {len(prefixes)} Proton prefixes")
-    return prefixes
+    return _find_prefixes()
 
 
 async def get_wine_prefixes() -> list[Path]:
@@ -297,7 +320,13 @@ async def get_wine_prefixes() -> list[Path]:
     Returns:
         List of paths to Wine prefix drive_c directories.
     """
-    prefixes = []
+    prefixes = await anyio.to_thread.run_sync(_wine_prefixes_sync, limiter=thread_io)
+    logger.info(f"Found {len(prefixes)} Wine prefixes")
+    return prefixes
+
+
+def _wine_prefixes_sync() -> list[Path]:
+    """Synchronous core of :func:`get_wine_prefixes`."""
 
     def _find_wine_prefixes() -> list[Path]:
         result = []
@@ -332,9 +361,7 @@ async def get_wine_prefixes() -> list[Path]:
 
         return result
 
-    prefixes = await anyio.to_thread.run_sync(_find_wine_prefixes, limiter=thread_io)
-    logger.info(f"Found {len(prefixes)} Wine prefixes")
-    return prefixes
+    return _find_wine_prefixes()
 
 
 async def scan_proton_games(prefix: Path) -> list[Path]:
@@ -353,6 +380,11 @@ async def scan_proton_games(prefix: Path) -> list[Path]:
     Returns:
         List of game directory paths.
     """
+    return await anyio.to_thread.run_sync(_prefix_games_sync, prefix, limiter=thread_io)
+
+
+def _prefix_games_sync(prefix: Path) -> list[Path]:
+    """Synchronous core of :func:`scan_proton_games`."""
 
     def _find_games() -> list[Path]:
         result = []
@@ -377,7 +409,7 @@ async def scan_proton_games(prefix: Path) -> list[Path]:
 
         return result
 
-    return await anyio.to_thread.run_sync(_find_games, limiter=thread_io)
+    return _find_games()
 
 
 async def get_all_linux_game_paths() -> dict[str, Any]:
@@ -469,3 +501,44 @@ async def get_all_linux_game_paths() -> dict[str, Any]:
         logger.warning(f"Skipped {len(all_skipped)} inaccessible paths (use flatpak override to grant access)")
 
     return result
+
+
+def collect_linux_skipped_paths_sync() -> list[dict[str, str]]:
+    """The ``skipped_paths`` list of :func:`get_all_linux_game_paths`, alone.
+
+    Same paths, same order, same reasons - but computed in ONE synchronous pass
+    (run it on a single worker thread) without building the accessible-path
+    lists nobody reads. The scanner only ever wanted this list, and used to get
+    it by re-running the whole async discovery after the scan, with a thread
+    hop per Proton prefix and per path.
+    """
+    skipped: list[dict[str, str]] = []
+
+    steam_path = get_linux_steam_path_sync()
+    if steam_path:
+        skipped.extend(_filter_accessible_paths_sync(_linux_steam_libraries_sync(steam_path))[1])
+
+        proton_games: list[Path] = []
+        for prefix in _proton_prefixes_sync(steam_path):
+            try:
+                proton_games.extend(_prefix_games_sync(prefix))
+            except Exception as e:
+                logger.warning(f"Error scanning Proton prefix {prefix}: {e}")
+        skipped.extend(_filter_accessible_paths_sync(proton_games)[1])
+
+    wine_games: list[Path] = []
+    for prefix in _wine_prefixes_sync():
+        try:
+            wine_games.extend(_prefix_games_sync(prefix))
+        except Exception as e:
+            logger.warning(f"Error scanning Wine prefix {prefix}: {e}")
+    skipped.extend(_filter_accessible_paths_sync(wine_games)[1])
+
+    if skipped:
+        logger.warning(f"Skipped {len(skipped)} inaccessible paths (use flatpak override to grant access)")
+    return skipped
+
+
+async def collect_linux_skipped_paths() -> list[dict[str, str]]:
+    """Async wrapper: :func:`collect_linux_skipped_paths_sync` on one worker."""
+    return await anyio.to_thread.run_sync(collect_linux_skipped_paths_sync, limiter=thread_io)

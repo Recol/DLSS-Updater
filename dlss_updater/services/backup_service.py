@@ -114,11 +114,14 @@ def get_backup_overview_sync() -> BackupOverview:
 
     SYNC; safe for a ``HyperParallelLoader`` LoadTask. Lets a caller render the
     header total and the on-screen groups from a single reconciled snapshot
-    (``overview.is_consistent()`` holds whenever no rows change mid-read).
+    (``overview.is_consistent()`` holds by construction: the three queries run
+    in one read transaction on this thread's connection, so a backup written
+    concurrently is either in all three results or in none).
     """
-    total_count, total_bytes = db_manager.get_backup_summary_stats_sync()
-    linked = db_manager.get_backups_grouped_by_game_sync()
-    orphaned = db_manager.get_orphaned_backups_grouped_sync()
+    with db_manager.read_snapshot_sync():
+        total_count, total_bytes = db_manager.get_backup_summary_stats_sync()
+        linked = db_manager.get_backups_grouped_by_game_sync()
+        orphaned = db_manager.get_orphaned_backups_grouped_sync()
     return BackupOverview(
         total_count=total_count,
         total_bytes=total_bytes,

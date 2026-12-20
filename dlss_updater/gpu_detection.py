@@ -410,18 +410,15 @@ def gpu_supports_fsr4(gpu: PCIGPU) -> bool:
     )
 
 
-def system_supports_fsr4_sync() -> bool:
-    """
-    True if ANY installed GPU can run FSR 4.
+# The installed GPUs do not change while the app runs, and enumeration hits the
+# registry (Windows) or sysfs (Linux). Computed once per process under a lock so
+# concurrent first callers on the free-threaded build enumerate only once, and
+# the INFO verdict is logged once rather than per DLL / per game.
+_fsr4_capable: bool | None = None
+_fsr4_lock = threading.Lock()
 
-    Used to gate *installing new* FidelityFX DLLs into a game that ships only
-    FSR 3.1: on hardware that cannot run FSR 4 this would swap working
-    upscaling for none at all. Replacing DLLs a game already has is unaffected.
 
-    Deliberately fails CLOSED — if enumeration returns nothing (unsupported
-    platform, registry unreadable, sysfs absent) this returns False and the
-    caller keeps today's replace-only behaviour.
-    """
+def _compute_system_supports_fsr4() -> bool:
     gpus = detect_gpus_sync()
     if not gpus:
         logger.info("No GPUs enumerated - treating system as not FSR 4 capable")
@@ -437,6 +434,36 @@ def system_supports_fsr4_sync() -> bool:
         f"that lack them (found: {[g.vendor for g in gpus]})"
     )
     return False
+
+
+def system_supports_fsr4_sync() -> bool:
+    """
+    True if ANY installed GPU can run FSR 4. Memoized for the process lifetime.
+
+    Used to gate *installing new* FidelityFX DLLs into a game that ships only
+    FSR 3.1: on hardware that cannot run FSR 4 this would swap working
+    upscaling for none at all. Replacing DLLs a game already has is unaffected.
+
+    Deliberately fails CLOSED — if enumeration returns nothing (unsupported
+    platform, registry unreadable, sysfs absent) this returns False and the
+    caller keeps today's replace-only behaviour. An enumeration that RAISES is
+    not memoized, so a transient failure is retried on the next call.
+    """
+    global _fsr4_capable
+    cached = _fsr4_capable
+    if cached is not None:
+        return cached
+    with _fsr4_lock:
+        if _fsr4_capable is None:
+            _fsr4_capable = _compute_system_supports_fsr4()
+        return _fsr4_capable
+
+
+def _reset_fsr4_cache() -> None:
+    """Forget the memoized FSR 4 verdict (tests)."""
+    global _fsr4_capable
+    with _fsr4_lock:
+        _fsr4_capable = None
 
 
 async def system_supports_fsr4() -> bool:

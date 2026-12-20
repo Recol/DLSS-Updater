@@ -3,21 +3,28 @@ Database Manager for DLSS Updater
 SQLite-based persistent storage for games, DLLs, backups, and update history
 
 Performance optimizations:
-- Connection pooling with aiosqlite for true async operations
+- Every query runs on an anyio worker / ThreadPoolExecutor thread through a
+  reused thread-local sqlite3 connection (no per-call connect/close, statement
+  cache kept warm). There is no async connection pool.
 - Batch upsert operations for games and DLLs
-- Thread-local connection reuse for sync operations
+- Variable-length IN lists are bound as ONE JSON parameter
+  (``IN (SELECT value FROM json_each(?))``), so the statement text is constant
+  and stays in the per-connection statement cache.
 """
 
+import os
 import sqlite3
 import threading
 import zlib
+from collections.abc import Iterable
 from pathlib import Path, PurePath
 from typing import Any
-from contextlib import asynccontextmanager
+from contextlib import contextmanager
+from collections.abc import Generator
 from datetime import UTC, datetime
 
-import aiosqlite
 import anyio
+import msgspec
 
 from dlss_updater.concurrency_limiters import thread_io
 from dlss_updater.logger import setup_logger
@@ -77,9 +84,9 @@ _db_manager_lock = threading.Lock()
 ROLLBACK_FLAG_THRESHOLD = 2
 ROLLBACK_WINDOW_DAYS = 2.0
 
-# Shared SQLite pragmas applied to EVERY connection (async pool, thread-local,
-# schema-setup, dedicated bulk-write). Single source of truth for connection
-# tuning so the async pool / thread-local / schema paths can never drift apart.
+# Shared SQLite pragmas applied to EVERY connection (thread-local and
+# schema-setup). Single source of truth for connection tuning so the two paths
+# can never drift apart.
 #
 # journal_mode=WAL is deliberately NOT here: it is a PERSISTENT database-file
 # setting (it survives once written), so it is set exactly once during schema
@@ -91,7 +98,68 @@ _CONNECTION_PRAGMAS = (
     "PRAGMA mmap_size=134217728;"   # 128MB memory-mapped I/O
     "PRAGMA temp_store=MEMORY;"     # keep temp b-trees in RAM
     "PRAGMA foreign_keys=ON;"       # enforce ON DELETE CASCADE (off by default in SQLite)
+    # Bound the work ANALYZE / PRAGMA optimize may do per index (approximate
+    # stats are as good as exact ones for the planner), so optimize is cheap
+    # enough to run at startup and on close.
+    "PRAGMA analysis_limit=400;"
 )
+
+# Statement-cache size for every connection. The default (128) is smaller than
+# the number of distinct statements this module issues over a session; with the
+# json_each IN-list form the statement text is constant, so a hit is reliable.
+_CACHED_STATEMENTS = 256
+
+
+def _json_list(values: Iterable[Any]) -> str:
+    """Encode an IN-list as a JSON array TEXT parameter for ``json_each(?)``.
+
+    Returned as ``str`` deliberately: a ``bytes`` parameter binds as a BLOB,
+    and SQLite 3.45+ reads a BLOB argument to json_each as JSONB, not JSON text.
+    """
+    return msgspec.json.encode(list(values)).decode()
+
+
+# FTS5 sync triggers for steam_apps. Shared by schema creation, the #246
+# migration and replace_steam_apps (which drops them for a bulk reload and
+# rebuilds the index in one pass instead of firing a trigger per row).
+_STEAM_FTS_TRIGGER_NAMES = ("steam_apps_ai", "steam_apps_ad", "steam_apps_au")
+_STEAM_FTS_TRIGGERS_SQL = (
+    """
+    CREATE TRIGGER IF NOT EXISTS steam_apps_ai AFTER INSERT ON steam_apps BEGIN
+        INSERT INTO steam_apps_fts(rowid, name, name_search)
+        VALUES (new.appid, new.name, new.name_search);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS steam_apps_ad AFTER DELETE ON steam_apps BEGIN
+        INSERT INTO steam_apps_fts(steam_apps_fts, rowid, name, name_search)
+        VALUES ('delete', old.appid, old.name, old.name_search);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS steam_apps_au AFTER UPDATE ON steam_apps BEGIN
+        INSERT INTO steam_apps_fts(steam_apps_fts, rowid, name, name_search)
+        VALUES ('delete', old.appid, old.name, old.name_search);
+        INSERT INTO steam_apps_fts(rowid, name, name_search)
+        VALUES (new.appid, new.name, new.name_search);
+    END
+    """,
+)
+
+# The FTS5 table definition, shared by schema creation and the migration.
+# prefix='2 3' builds extra prefix indexes so the search's trailing ``word*``
+# term is an index lookup for the short prefixes typed first ("st*", "sta*")
+# instead of a scan over every token. Changing this layout requires bumping
+# STEAM_FTS_SCHEMA_VERSION so existing installs rebuild.
+_STEAM_FTS_CREATE_SQL = """
+    CREATE VIRTUAL TABLE IF NOT EXISTS steam_apps_fts USING fts5(
+        name,
+        name_search,
+        content='steam_apps',
+        content_rowid='appid',
+        prefix='2 3'
+    )
+"""
 
 
 def _apply_connection_pragmas(conn: sqlite3.Connection) -> None:
@@ -99,10 +167,6 @@ def _apply_connection_pragmas(conn: sqlite3.Connection) -> None:
 
     ``executescript`` runs the pragmas outside any transaction (it implicitly
     commits first), which is required for ``foreign_keys`` to take effect.
-
-    The async (aiosqlite) connection paths apply the SAME ``_CONNECTION_PRAGMAS``
-    via ``await conn.executescript(...)`` because their ``execute`` is a coroutine
-    and cannot call this sync helper directly.
     """
     conn.executescript(_CONNECTION_PRAGMAS)
 
@@ -287,20 +351,25 @@ class DatabaseManager:
             self.db_path = APP_CONFIG_DIR / "games.db"
             self.initialized = False
 
-            # Connection pool for async operations (aiosqlite)
-            self._async_pool: list[Any] = []  # List of aiosqlite.Connection
-            self._pool_size = 5
-            self._pool_lock = anyio.Lock()
-            self._pool_semaphore: anyio.Semaphore | None = None
-            self._pool_active = False  # Track pool lifecycle state
-
             # Thread-local storage for sync operations (connection reuse)
             self._thread_local = threading.local()
+
+            # Registry of every live thread-local connection, so close() can
+            # release ALL of them (not just the calling thread's) and so a
+            # connection whose owner thread has exited (anyio retires idle
+            # workers) is closed instead of leaking with the registry's ref.
+            # Keyed by id(conn) -> (owner thread, conn). Guarded by a plain
+            # threading.Lock: touched only on connect/close, never per query.
+            self._conn_registry_lock = threading.Lock()
+            self._conn_registry: dict[int, tuple[threading.Thread, sqlite3.Connection]] = {}
+            # Bumped by close(); a thread-local connection opened under an older
+            # generation was closed from another thread and must be reopened.
+            self._conn_generation = 0
 
             logger.info(f"Database path: {self.db_path}")
 
     async def initialize(self):
-        """Initialize database schema only (pool creation is lazy via ensure_pool)"""
+        """Initialize database schema"""
         if self.initialized:
             return
 
@@ -309,136 +378,19 @@ class DatabaseManager:
         self.initialized = True
         logger.info("Database schema initialized successfully")
 
-    async def _create_pool(self):
-        """
-        Create the async connection pool.
-
-        Thread-safe: Uses _pool_lock to prevent concurrent pool creation.
-        Called lazily by ensure_pool() when first database operation occurs.
-        """
-        async with self._pool_lock:
-            # Double-check after acquiring lock (another coroutine may have created pool)
-            if self._pool_active:
-                return
-
-            # Initialize semaphore for connection pool
-            if self._pool_semaphore is None:
-                self._pool_semaphore = anyio.Semaphore(self._pool_size)
-
-            # Create async connection pool
-            try:
-                for _ in range(self._pool_size):
-                    conn = await aiosqlite.connect(str(self.db_path))
-                    conn.row_factory = aiosqlite.Row
-                    # Apply the shared pragma set (foreign_keys, busy_timeout, WAL tuning).
-                    await conn.executescript(_CONNECTION_PRAGMAS)
-                    self._async_pool.append(conn)
-
-                self._pool_active = True
-                logger.info(f"Connection pool created ({len(self._async_pool)} connections)")
-            except Exception as e:
-                logger.error(f"Failed to create async pool: {e}")
-                raise
-
     async def ensure_pool(self):
+        """Compatibility shim: make sure the schema exists.
+
+        There is no connection pool any more (the aiosqlite pool was created
+        but never used for a query, and has been removed). Every query goes
+        through ``_get_thread_connection()`` on a worker thread. Kept because
+        UI views still call it before their first load; after startup it is a
+        single attribute check.
         """
-        Ensure the connection pool is ready before database operations.
+        if not self.initialized:
+            await self.initialize()
 
-        This method implements lazy pool initialization - the pool is only
-        created when first needed, not at application startup. This improves
-        startup performance and resource utilization.
-
-        Thread-safe for free-threaded Python 3.14: Pool state check and
-        creation are both done under the same lock to prevent TOCTOU races.
-        """
-        # Check and create pool atomically under lock to prevent TOCTOU race
-        async with self._pool_lock:
-            if self._pool_active:
-                return
-
-            # Initialize semaphore for connection pool
-            if self._pool_semaphore is None:
-                self._pool_semaphore = anyio.Semaphore(self._pool_size)
-
-            # Create async connection pool
-            try:
-                for _ in range(self._pool_size):
-                    conn = await aiosqlite.connect(str(self.db_path))
-                    conn.row_factory = aiosqlite.Row
-                    # Apply the shared pragma set (foreign_keys, busy_timeout, WAL tuning).
-                    await conn.executescript(_CONNECTION_PRAGMAS)
-                    self._async_pool.append(conn)
-
-                self._pool_active = True
-                logger.info(f"Connection pool created ({len(self._async_pool)} connections)")
-            except Exception as e:
-                logger.error(f"Failed to create async pool: {e}")
-                raise
-
-    @asynccontextmanager
-    async def get_async_connection(self):
-        """
-        Get an async connection from the pool.
-
-        Thread-safe for free-threaded Python 3.14: Validates connections
-        before returning to pool to prevent leaking broken connections.
-
-        Usage:
-            async with db_manager.get_async_connection() as conn:
-                await conn.execute(...)
-        """
-        await self._pool_semaphore.acquire()
-        conn = None
-        conn_valid = True
-
-        try:
-            async with self._pool_lock:
-                if self._async_pool:
-                    conn = self._async_pool.pop()
-
-            # Validate pooled connection or create new one
-            if conn is not None:
-                try:
-                    # Quick validation query
-                    await conn.execute("SELECT 1")
-                except Exception:
-                    # Connection is broken, create fresh one
-                    conn_valid = False
-                    try:
-                        await conn.close()
-                    except Exception:
-                        pass
-                    conn = await aiosqlite.connect(str(self.db_path))
-                    conn.row_factory = aiosqlite.Row
-                    await conn.executescript(_CONNECTION_PRAGMAS)
-                    conn_valid = True
-            else:
-                # Pool exhausted, create new connection
-                conn = await aiosqlite.connect(str(self.db_path))
-                conn.row_factory = aiosqlite.Row
-                await conn.executescript(_CONNECTION_PRAGMAS)
-
-            yield conn
-
-        except Exception:
-            # Mark connection as invalid on any exception during use
-            conn_valid = False
-            raise
-        finally:
-            if conn is not None:
-                if conn_valid:
-                    # Return valid connection to pool
-                    async with self._pool_lock:
-                        self._async_pool.append(conn)
-                else:
-                    # Close invalid connection instead of returning to pool
-                    try:
-                        await conn.close()
-                    except Exception:
-                        pass
-            self._pool_semaphore.release()
-
-    def _new_connection(self) -> sqlite3.Connection:
+    def _new_connection(self, *, cross_thread_close: bool = False) -> sqlite3.Connection:
         """
         Open a fresh sync connection with the shared pragma set already applied.
 
@@ -449,11 +401,19 @@ class DatabaseManager:
         also gets ``busy_timeout=0``, i.e. an instant SQLITE_BUSY the moment a
         genuine concurrent writer holds the lock (free-threaded Python 3.14).
 
-        Deliberately does NOT set ``row_factory``: callers index rows positionally,
-        so the default tuple factory is kept and only the paths that want
-        ``sqlite3.Row`` opt in themselves.
+        Deliberately does NOT set ``row_factory``: every caller indexes rows
+        positionally, so the default (fastest) tuple factory is kept.
+
+        ``cross_thread_close`` disables sqlite3's same-thread check. Only the
+        thread-local connections use it, and only so that close() and the
+        dead-thread reaper may CLOSE them from another thread; each one is still
+        only ever queried by the thread that owns it.
         """
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(
+            str(self.db_path),
+            cached_statements=_CACHED_STATEMENTS,
+            check_same_thread=not cross_thread_close,
+        )
         _apply_connection_pragmas(conn)
         return conn
 
@@ -461,11 +421,38 @@ class DatabaseManager:
         """
         Get a thread-local reusable connection for sync operations.
         Reuses connection within the same thread to reduce overhead.
+
+        Transaction contract for callers: the connection is shared by every
+        operation that runs on this thread, so a method that writes must end
+        with ``commit()`` or ``rollback()`` on every path (never leave an
+        implicit transaction open), and must NOT ``close()`` it.
         """
-        if not hasattr(self._thread_local, 'connection') or self._thread_local.connection is None:
-            self._thread_local.connection = self._new_connection()
-            self._thread_local.connection.row_factory = sqlite3.Row
-        return self._thread_local.connection
+        local = self._thread_local
+        conn = getattr(local, 'connection', None)
+        if conn is not None and getattr(local, 'generation', -1) == self._conn_generation:
+            return conn
+
+        conn = self._new_connection(cross_thread_close=True)
+        local.connection = conn
+        local.generation = self._conn_generation
+        self._register_connection(conn)
+        return conn
+
+    def _register_connection(self, conn: sqlite3.Connection) -> None:
+        """Track a new thread-local connection; reap ones whose thread died."""
+        me = threading.current_thread()
+        dead: list[sqlite3.Connection] = []
+        with self._conn_registry_lock:
+            for key, (owner, other) in list(self._conn_registry.items()):
+                if not owner.is_alive():
+                    dead.append(other)
+                    del self._conn_registry[key]
+            self._conn_registry[id(conn)] = (me, conn)
+        for other in dead:
+            try:
+                other.close()
+            except Exception as e:
+                logger.debug(f"Error closing connection of exited thread: {e}")
 
     def _close_thread_connection(self):
         """
@@ -474,51 +461,97 @@ class DatabaseManager:
         Thread-safe: Only affects the calling thread's connection.
         Should be called when a thread is about to exit or during cleanup.
         """
-        if hasattr(self._thread_local, 'connection') and self._thread_local.connection:
+        conn = getattr(self._thread_local, 'connection', None)
+        if conn is None:
+            return
+        with self._conn_registry_lock:
+            self._conn_registry.pop(id(conn), None)
+        try:
+            conn.close()
+        except Exception as e:
+            logger.debug(f"Error closing thread-local connection: {e}")
+        finally:
+            self._thread_local.connection = None
+
+    def _close_all_connections_sync(self) -> int:
+        """Run ``PRAGMA optimize`` and close EVERY registered connection.
+
+        Bumps the generation first, so any thread that touches the database
+        afterwards transparently opens a fresh connection instead of hitting
+        "Cannot operate on a closed database".
+        """
+        with self._conn_registry_lock:
+            self._conn_generation += 1
+            conns = [c for _owner, c in self._conn_registry.values()]
+            self._conn_registry.clear()
+
+        closed = 0
+        for conn in conns:
             try:
-                self._thread_local.connection.close()
+                # SQLite's recommendation: optimize just before closing each
+                # connection. Usually a no-op; bounded by analysis_limit.
+                conn.execute("PRAGMA optimize")
             except Exception as e:
-                logger.debug(f"Error closing thread-local connection: {e}")
-            finally:
-                self._thread_local.connection = None
+                logger.debug(f"PRAGMA optimize on close failed: {e}")
+            try:
+                conn.close()
+                closed += 1
+            except Exception as e:
+                logger.debug(f"Error closing connection: {e}")
+        self._thread_local.connection = None
+        return closed
 
     async def close(self):
         """
-        Close all pooled connections and reset pool state.
+        Close every thread-local connection (all threads, not only the caller's).
 
-        This method safely closes all async connections in the pool,
-        clears the pool list, resets the pool state to inactive, and
-        closes any thread-local connection for the calling thread.
-
-        The pool can be recreated by calling ensure_pool() again.
-
-        Thread-safe for free-threaded Python 3.14: Uses asyncio.Lock for
-        async pool and handles thread-local connections separately.
+        Safe to call more than once, and the manager stays usable afterwards:
+        the next query on any thread opens a new connection.
         """
-        # Close thread-local connection first (sync, thread-specific)
-        self._close_thread_connection()
+        closed = await anyio.to_thread.run_sync(self._close_all_connections_sync, limiter=thread_io)
+        logger.info(f"Database connections closed ({closed} released)")
 
-        async with self._pool_lock:
-            if not self._pool_active and not self._async_pool:
-                logger.debug("Pool already closed or never initialized")
-                return
+    @contextmanager
+    def read_snapshot_sync(self) -> Generator[sqlite3.Connection]:
+        """Run several reads on this thread against ONE consistent snapshot.
 
-            closed_count = 0
-            for conn in self._async_pool:
-                try:
-                    await conn.close()
-                    closed_count += 1
-                except Exception as e:
-                    logger.debug(f"Error closing pooled connection: {e}")
+        Every ``*_sync`` read called inside the block uses this thread's
+        connection, so wrapping them in a deferred ``BEGIN`` makes them see the
+        same committed state (WAL readers never block writers). Re-entrant: an
+        already-open transaction is simply reused.
+        """
+        conn = self._get_thread_connection()
+        if conn.in_transaction:
+            yield conn
+            return
+        conn.execute("BEGIN")
+        try:
+            yield conn
+        finally:
+            try:
+                conn.commit()  # read-only: just releases the snapshot
+            except Exception:
+                conn.rollback()
 
-            self._async_pool.clear()
-            self._pool_active = False
+    def optimize_sync(self) -> None:
+        """Refresh planner statistics where they have gone stale.
 
-            logger.info(f"Database pool closed ({closed_count} connections released)")
+        Call after bulk writes (a full scan, a settings import, a Steam app list
+        reload). ``0x10002`` = check every table, not just ones this connection
+        has queried; ``analysis_limit`` keeps it cheap.
+        """
+        try:
+            self._get_thread_connection().execute("PRAGMA optimize=0x10002")
+        except Exception as e:
+            logger.debug(f"PRAGMA optimize failed: {e}")
+
+    async def optimize(self) -> None:
+        """Async wrapper for :meth:`optimize_sync`."""
+        await anyio.to_thread.run_sync(self.optimize_sync, limiter=thread_io)
 
     def _create_schema(self):
         """Create database schema (runs in thread)"""
-        conn = self._new_connection()  # New connection for schema setup
+        conn = self._new_connection()  # Dedicated short-lived connection for schema setup
         cursor = conn.cursor()
 
         try:
@@ -626,38 +659,11 @@ class DatabaseManager:
             # content_rowid='appid' links FTS5 rows to steam_apps.appid.
             # Indexes name (raw) + name_search (spaced normalized) — NOT name_normalized,
             # whose space-less single giant token is useless for word-level search.
-            cursor.execute("""
-                CREATE VIRTUAL TABLE IF NOT EXISTS steam_apps_fts USING fts5(
-                    name,
-                    name_search,
-                    content='steam_apps',
-                    content_rowid='appid'
-                )
-            """)
+            cursor.execute(_STEAM_FTS_CREATE_SQL)
 
             # Triggers to keep FTS5 index in sync with steam_apps table
-            cursor.execute("""
-                CREATE TRIGGER IF NOT EXISTS steam_apps_ai AFTER INSERT ON steam_apps BEGIN
-                    INSERT INTO steam_apps_fts(rowid, name, name_search)
-                    VALUES (new.appid, new.name, new.name_search);
-                END
-            """)
-
-            cursor.execute("""
-                CREATE TRIGGER IF NOT EXISTS steam_apps_ad AFTER DELETE ON steam_apps BEGIN
-                    INSERT INTO steam_apps_fts(steam_apps_fts, rowid, name, name_search)
-                    VALUES ('delete', old.appid, old.name, old.name_search);
-                END
-            """)
-
-            cursor.execute("""
-                CREATE TRIGGER IF NOT EXISTS steam_apps_au AFTER UPDATE ON steam_apps BEGIN
-                    INSERT INTO steam_apps_fts(steam_apps_fts, rowid, name, name_search)
-                    VALUES ('delete', old.appid, old.name, old.name_search);
-                    INSERT INTO steam_apps_fts(rowid, name, name_search)
-                    VALUES (new.appid, new.name, new.name_search);
-                END
-            """)
+            for trigger_sql in _STEAM_FTS_TRIGGERS_SQL:
+                cursor.execute(trigger_sql)
 
             # Search history table
             cursor.execute("""
@@ -735,6 +741,20 @@ class DatabaseManager:
             except sqlite3.OperationalError:
                 pass  # Column already exists
 
+            # Migration: on-disk fingerprint of each DLL (st_mtime_ns, st_size).
+            #
+            # Lets the version refresh skip the PE parse for every DLL whose file
+            # is byte-for-byte where we last read it (batch_refresh_dll_versions_sync,
+            # and the scanner via get_dll_fingerprints_sync). Both NULL means
+            # "unknown, read the file", which is what every pre-existing row gets.
+            game_dll_columns = {
+                row[1] for row in cursor.execute("PRAGMA table_info(game_dlls)").fetchall()
+            }
+            for column in ("file_mtime_ns", "file_size"):
+                if column not in game_dll_columns:
+                    cursor.execute(f"ALTER TABLE game_dlls ADD COLUMN {column} INTEGER")
+                    logger.info(f"Migration: Added {column} column to game_dlls table")
+
             # Migration: Rollback detection columns on dll_backups
             try:
                 cursor.execute("ALTER TABLE dll_backups ADD COLUMN restored_at TIMESTAMP")
@@ -771,18 +791,46 @@ class DatabaseManager:
                 WHERE launcher = 'Steam' AND steam_app_id IS NOT NULL AND resolution_source IS NULL
             """)
 
+            # Redundant indexes dropped (each is a left prefix of another index
+            # or of the PRIMARY KEY, so it only cost write amplification):
+            #   idx_game_dlls_game_id       -> idx_game_dlls_game_type (game_id, dll_type)
+            #   idx_dll_backups_game_dll_id -> idx_dll_backups_game_dll_active (game_dll_id, is_active)
+            #   idx_game_dlss_presets_game  -> game_id IS the INTEGER PRIMARY KEY (rowid)
+            #   idx_games_launcher          -> idx_games_launcher_name (launcher, name, ...)
+            #   idx_games_name              -> idx_games_name_launcher (name NOCASE, launcher)
+            #   idx_dll_backups_active      -> replaced by the partial
+            #                                  idx_dll_backups_active_created below; a
+            #                                  boolean index never beat a table scan.
+            for redundant in (
+                "idx_game_dlls_game_id",
+                "idx_dll_backups_game_dll_id",
+                "idx_game_dlss_presets_game",
+                "idx_games_launcher",
+                "idx_games_name",
+                "idx_dll_backups_active",
+            ):
+                cursor.execute(f"DROP INDEX IF EXISTS {redundant}")
+
             # Create indexes
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_launcher ON games(launcher)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_steam_app_id ON games(steam_app_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_resolution_source ON games(resolution_source)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_game_dlls_game_id ON game_dlls(game_id)")
+            # Serves "ORDER BY launcher, name" (game list loads) without a sort, and
+            # the GROUP BY name, launcher, steam_app_id of the grouped variant.
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_games_launcher_name ON games(launcher, name, steam_app_id)"
+            )
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_game_dlls_dll_type ON game_dlls(dll_type)")
             # Composite index for queries filtering by game_id AND dll_type
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_game_dlls_game_type ON game_dlls(game_id, dll_type)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_dll_backups_game_dll_id ON dll_backups(game_dll_id)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_dll_backups_active ON dll_backups(is_active)")
             # Composite index for backup queries that filter by game_dll_id AND is_active
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_dll_backups_game_dll_active ON dll_backups(game_dll_id, is_active)")
+            # Every backup listing is "WHERE is_active = 1 ORDER BY backup_created_at
+            # DESC" (paginated/all-backups/orphans); a partial index walks them in
+            # order with no temp B-tree, and only holds the live rows.
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dll_backups_active_created "
+                "ON dll_backups(backup_created_at DESC) WHERE is_active = 1"
+            )
             # Index for rollback flag detection (filter by restored_at IS NOT NULL)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_dll_backups_restored_at ON dll_backups(restored_at) WHERE restored_at IS NOT NULL")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_update_history_game_dll_id ON update_history(game_dll_id)")
@@ -792,14 +840,14 @@ class DatabaseManager:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_steam_apps_normalized ON steam_apps(name_normalized)")
 
             # Search-related indexes for fast game name lookups
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_name ON games(name COLLATE NOCASE)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_name_launcher ON games(name COLLATE NOCASE, launcher)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_search_history_timestamp ON search_history(timestamp DESC)")
-
-            # Index for per-game DLSS preset lookups (PRIMARY KEY already covers
-            # game_id, but the explicit index matches the spec and the existing
-            # convention of declaring per-game-id indexes).
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_game_dlss_presets_game ON game_dlss_presets(game_id)")
+            # The search-history dedup is "query = ? COLLATE NOCASE"; this makes it
+            # an index probe instead of a LOWER(query) table scan.
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_search_history_query_nocase "
+                "ON search_history(query COLLATE NOCASE)"
+            )
 
             # Steam apps FTS schema migration (issue #246).
             # Existing installs have an FTS index over (name, name_normalized) where
@@ -810,6 +858,14 @@ class DatabaseManager:
             self._migrate_steam_fts_schema(cursor)
 
             conn.commit()
+
+            # Gather stats for any table whose stats are missing or stale
+            # (0x10002: consider every table, not only ones this connection
+            # queried). Bounded by analysis_limit, so cheap on every startup.
+            try:
+                cursor.execute("PRAGMA optimize=0x10002")
+            except sqlite3.Error as e:
+                logger.debug(f"PRAGMA optimize after schema setup failed: {e}")
             logger.info("Database schema created successfully")
 
         except Exception as e:
@@ -823,7 +879,8 @@ class DatabaseManager:
     # existing installs rebuild instead of silently keeping a broken index.
     #   v0 -> pre-#246: FTS over (name, name_normalized) [space-less giant token]
     #   v1 -> #246: FTS over (name, name_search) [normalized WITH spaces]
-    STEAM_FTS_SCHEMA_VERSION = 1
+    #   v2 -> Dec 2026: same columns plus prefix='2 3' prefix indexes
+    STEAM_FTS_SCHEMA_VERSION = 2
 
     def _migrate_steam_fts_schema(self, cursor: sqlite3.Cursor) -> None:
         """Upgrade the Steam apps FTS index in place (issue #246).
@@ -881,34 +938,9 @@ class DatabaseManager:
             logger.info(f"Backfilled name_search for {len(updates)} Steam apps")
 
         # 4. Recreate the FTS virtual table + triggers over (name, name_search).
-        cursor.execute("""
-            CREATE VIRTUAL TABLE steam_apps_fts USING fts5(
-                name,
-                name_search,
-                content='steam_apps',
-                content_rowid='appid'
-            )
-        """)
-        cursor.execute("""
-            CREATE TRIGGER steam_apps_ai AFTER INSERT ON steam_apps BEGIN
-                INSERT INTO steam_apps_fts(rowid, name, name_search)
-                VALUES (new.appid, new.name, new.name_search);
-            END
-        """)
-        cursor.execute("""
-            CREATE TRIGGER steam_apps_ad AFTER DELETE ON steam_apps BEGIN
-                INSERT INTO steam_apps_fts(steam_apps_fts, rowid, name, name_search)
-                VALUES ('delete', old.appid, old.name, old.name_search);
-            END
-        """)
-        cursor.execute("""
-            CREATE TRIGGER steam_apps_au AFTER UPDATE ON steam_apps BEGIN
-                INSERT INTO steam_apps_fts(steam_apps_fts, rowid, name, name_search)
-                VALUES ('delete', old.appid, old.name, old.name_search);
-                INSERT INTO steam_apps_fts(rowid, name, name_search)
-                VALUES (new.appid, new.name, new.name_search);
-            END
-        """)
+        cursor.execute(_STEAM_FTS_CREATE_SQL)
+        for trigger_sql in _STEAM_FTS_TRIGGERS_SQL:
+            cursor.execute(trigger_sql)
 
         # 5. Rebuild the FTS index from the content table in one shot.
         cursor.execute("INSERT INTO steam_apps_fts(steam_apps_fts) VALUES('rebuild')")
@@ -943,12 +975,12 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
-            placeholders = ','.join('?' * len(game_ids))
+            in_json = _json_list(game_ids)
             cursor.execute(
-                f"""
+                """
                 UPDATE games
                 SET last_scanned = CURRENT_TIMESTAMP
-                WHERE id IN ({placeholders})
+                WHERE id IN (SELECT value FROM json_each(?))
                 """,
                 game_ids,
             )
@@ -1250,10 +1282,10 @@ class DatabaseManager:
         conn = self._get_thread_connection()
         cursor = conn.cursor()
         try:
-            placeholders = ",".join("?" * len(dll_paths))
+            in_json = _json_list(dll_paths)
             cursor.execute(
-                f"SELECT dll_path, game_id FROM game_dlls WHERE dll_path IN ({placeholders})",
-                dll_paths
+                "SELECT dll_path, game_id FROM game_dlls WHERE dll_path IN (SELECT value FROM json_each(?))",
+                (in_json,)
             )
             return {row[0].lower(): row[1] for row in cursor.fetchall()}
         except Exception as e:
@@ -1272,7 +1304,7 @@ class DatabaseManager:
 
     def _delete_all_games(self):
         """Delete all games (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1291,8 +1323,6 @@ class DatabaseManager:
             logger.error(f"Error deleting all games: {e}", exc_info=True)
             conn.rollback()
             return 0
-        finally:
-            conn.close()
 
     async def cleanup_duplicate_games(self):
         """
@@ -1306,7 +1336,7 @@ class DatabaseManager:
 
     def _cleanup_duplicate_games(self):
         """Cleanup duplicate games (runs in thread) - optimized with batched SQL"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1351,11 +1381,11 @@ class DatabaseManager:
             """, dll_migrations)
 
             # Batch delete duplicate game entries
-            placeholders = ','.join('?' * len(all_remove_ids))
-            cursor.execute(f"""
+            in_json = _json_list(all_remove_ids)
+            cursor.execute("""
                 DELETE FROM games
-                WHERE id IN ({placeholders})
-            """, all_remove_ids)
+                WHERE id IN (SELECT value FROM json_each(?))
+            """, (in_json,))
 
             conn.commit()
             merged_count = len(all_remove_ids)
@@ -1374,8 +1404,6 @@ class DatabaseManager:
             logger.error(f"Error cleaning up duplicate games: {e}", exc_info=True)
             conn.rollback()
             return 0
-        finally:
-            conn.close()
 
     async def cleanup_missing_games(self, valid_game_paths: set[str]) -> int:
         """
@@ -1405,7 +1433,7 @@ class DatabaseManager:
         """Remove games not in valid_game_paths and not on filesystem (runs in thread)"""
         import os
 
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1432,8 +1460,8 @@ class DatabaseManager:
                 return 0
 
             # Batch delete phantom games (CASCADE handles related records)
-            placeholders = ','.join('?' * len(games_to_delete))
-            cursor.execute(f"DELETE FROM games WHERE id IN ({placeholders})", games_to_delete)
+            in_json = _json_list(games_to_delete)
+            cursor.execute("DELETE FROM games WHERE id IN (SELECT value FROM json_each(?))", (in_json,))
 
             conn.commit()
             deleted_count = len(games_to_delete)
@@ -1451,8 +1479,6 @@ class DatabaseManager:
             logger.error(f"Error cleaning up phantom games: {e}", exc_info=True)
             conn.rollback()
             return 0
-        finally:
-            conn.close()
 
     async def cleanup_orphan_dlls(self, valid_dll_paths: set[str]) -> int:
         """
@@ -1494,7 +1520,7 @@ class DatabaseManager:
         """Worker for _cleanup_orphan_dlls. Returns (deleted, newly_marked)."""
         import os
 
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1565,18 +1591,18 @@ class DatabaseManager:
                     logger.debug(f"Marking orphan DLL for deletion: {dll_path}")
 
             if dlls_to_unmark:
-                placeholders = ','.join('?' * len(dlls_to_unmark))
+                in_json = _json_list(dlls_to_unmark)
                 cursor.execute(
-                    f"UPDATE game_dlls SET missing_at = NULL WHERE id IN ({placeholders})",
-                    dlls_to_unmark,
+                    "UPDATE game_dlls SET missing_at = NULL WHERE id IN (SELECT value FROM json_each(?))",
+                    (in_json,),
                 )
                 logger.info(f"Restored {len(dlls_to_unmark)} previously-missing DLL record(s)")
 
             if dlls_to_mark:
-                placeholders = ','.join('?' * len(dlls_to_mark))
+                in_json = _json_list(dlls_to_mark)
                 cursor.execute(
-                    f"UPDATE game_dlls SET missing_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
-                    dlls_to_mark,
+                    "UPDATE game_dlls SET missing_at = CURRENT_TIMESTAMP WHERE id IN (SELECT value FROM json_each(?))",
+                    (in_json,),
                 )
                 logger.info(
                     f"Marked {len(dlls_to_mark)} DLL record(s) missing (kept: they hold "
@@ -1605,8 +1631,8 @@ class DatabaseManager:
             # exists, so no cascade can reach them, and game_dlls.id is
             # AUTOINCREMENT so a future insert can never reissue that id. They
             # keep showing up in get_orphaned_backups_grouped_sync as restorable.
-            placeholders = ','.join('?' * len(dlls_to_delete))
-            cursor.execute(f"DELETE FROM game_dlls WHERE id IN ({placeholders})", dlls_to_delete)
+            in_json = _json_list(dlls_to_delete)
+            cursor.execute("DELETE FROM game_dlls WHERE id IN (SELECT value FROM json_each(?))", (in_json,))
 
             conn.commit()
             deleted_count = len(dlls_to_delete)
@@ -1624,8 +1650,6 @@ class DatabaseManager:
             logger.error(f"Error cleaning up orphan DLLs: {e}", exc_info=True)
             conn.rollback()
             return 0, 0
-        finally:
-            conn.close()
 
     async def perform_post_scan_cleanup(
         self,
@@ -1714,7 +1738,7 @@ class DatabaseManager:
 
     def _get_game_dlss_presets(self, game_id: int) -> GameDLSSPresets | None:
         """Get per-game DLSS presets (runs in thread)."""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1730,8 +1754,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting per-game DLSS presets: {e}", exc_info=True)
             return None
-        finally:
-            conn.close()
 
     def get_game_exe_sync(self, game_id: int) -> str | None:
         """Return the cached resolved exe path for a game (None if unknown).
@@ -1781,7 +1803,7 @@ class DatabaseManager:
         profile_name: str | None,
     ) -> None:
         """Upsert per-game DLSS presets (runs in thread)."""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1806,8 +1828,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error saving per-game DLSS presets: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def delete_game_dlss_presets(self, game_id: int) -> None:
         """Delete persisted per-game DLSS preset selections for a game."""
@@ -1815,7 +1835,7 @@ class DatabaseManager:
 
     def _delete_game_dlss_presets(self, game_id: int) -> None:
         """Delete per-game DLSS presets (runs in thread)."""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1828,8 +1848,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error deleting per-game DLSS presets: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     def batch_get_game_dlss_presets_sync(
         self, game_ids: list[int]
@@ -1849,12 +1867,12 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
-            placeholders = ','.join('?' * len(game_ids))
-            cursor.execute(f"""
+            in_json = _json_list(game_ids)
+            cursor.execute("""
                 SELECT game_id, exe_name, exe_path, sr, rr, fg, profile_name, updated_at
                 FROM game_dlss_presets
-                WHERE game_id IN ({placeholders})
-            """, game_ids)
+                WHERE game_id IN (SELECT value FROM json_each(?))
+            """, (in_json,))
 
             result: dict[int, GameDLSSPresets] = {}
             for row in cursor.fetchall():
@@ -1873,13 +1891,16 @@ class DatabaseManager:
 
     def _upsert_game_dll(self, dll_data: dict[str, Any]) -> GameDLL | None:
         """Upsert game DLL (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
             cursor.execute("""
-                INSERT INTO game_dlls (game_id, dll_type, dll_filename, dll_path, current_version)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO game_dlls (
+                    game_id, dll_type, dll_filename, dll_path, current_version,
+                    file_mtime_ns, file_size
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dll_path) DO UPDATE SET
                     game_id = excluded.game_id,
                     dll_type = excluded.dll_type,
@@ -1888,14 +1909,20 @@ class DatabaseManager:
                     detected_at = CURRENT_TIMESTAMP,
                     -- Re-discovered, so it is no longer missing. This is the
                     -- heal for the offline-drive case (issue #281).
-                    missing_at = NULL
-                RETURNING *
+                    missing_at = NULL,
+                    -- The fingerprint always travels with current_version: a
+                    -- caller that supplies none resets it to unknown (NULL).
+                    file_mtime_ns = excluded.file_mtime_ns,
+                    file_size = excluded.file_size
+                RETURNING id, game_id, dll_type, dll_filename, dll_path, current_version, detected_at
             """, (
                 dll_data['game_id'],
                 dll_data['dll_type'],
                 dll_data['dll_filename'],
                 dll_data['dll_path'],
-                dll_data.get('current_version')
+                dll_data.get('current_version'),
+                dll_data.get('file_mtime_ns'),
+                dll_data.get('file_size'),
             ))
 
             row = cursor.fetchone()
@@ -1917,8 +1944,6 @@ class DatabaseManager:
             logger.error(f"Error upserting game DLL: {e}", exc_info=True)
             conn.rollback()
             return None
-        finally:
-            conn.close()
 
     async def get_game_dll_by_path(self, dll_path: str) -> GameDLL | None:
         """Get game DLL by path"""
@@ -1926,7 +1951,7 @@ class DatabaseManager:
 
     def _get_game_dll_by_path(self, dll_path: str) -> GameDLL | None:
         """Get game DLL by path (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1952,8 +1977,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting game DLL by path: {e}", exc_info=True)
             return None
-        finally:
-            conn.close()
 
     async def get_dlls_for_game(self, game_id: int) -> list[GameDLL]:
         """Get all DLLs for a specific game"""
@@ -1961,7 +1984,7 @@ class DatabaseManager:
 
     def _get_dlls_for_game(self, game_id: int) -> list[GameDLL]:
         """Get DLLs for game (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -1973,6 +1996,7 @@ class DatabaseManager:
                 SELECT id, game_id, dll_type, dll_filename, dll_path, current_version, detected_at
                 FROM game_dlls
                 WHERE game_id = ? AND missing_at IS NULL
+                ORDER BY id
             """, (game_id,))
 
             dlls = []
@@ -1992,8 +2016,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting DLLs for game: {e}", exc_info=True)
             return []
-        finally:
-            conn.close()
 
     async def update_game_dll_version(self, dll_id: int, new_version: str):
         """Update DLL version"""
@@ -2001,13 +2023,16 @@ class DatabaseManager:
 
     def _update_game_dll_version(self, dll_id: int, new_version: str):
         """Update DLL version (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
+            # The version was set by someone else (update/restore), not read
+            # alongside a stat, so the stored fingerprint no longer vouches for
+            # it: reset it and let the next refresh re-read the file.
             cursor.execute("""
                 UPDATE game_dlls
-                SET current_version = ?
+                SET current_version = ?, file_mtime_ns = NULL, file_size = NULL
                 WHERE id = ?
             """, (new_version, dll_id))
 
@@ -2016,8 +2041,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error updating DLL version: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def refresh_dll_versions_for_game(self, game_id: int) -> list[GameDLL]:
         """
@@ -2039,70 +2062,160 @@ class DatabaseManager:
         return await anyio.to_thread.run_sync(self._refresh_dll_versions_for_game, game_id, limiter=thread_io)
 
     def _refresh_dll_versions_for_game(self, game_id: int) -> list[GameDLL]:
-        """Re-read DLL versions from filesystem (runs in thread)"""
-        import os
-        from dlss_updater.updater import get_dll_version
+        """Re-read DLL versions from filesystem (runs in thread).
 
-        conn = self._new_connection()
-        cursor = conn.cursor()
-
+        Only DLLs whose (st_mtime_ns, st_size) differ from the stored
+        fingerprint are PE-parsed; see :meth:`batch_refresh_dll_versions_sync`.
+        """
         try:
-            # Get all DLLs for this game
-            cursor.execute("""
-                SELECT id, game_id, dll_type, dll_filename, dll_path, current_version, detected_at
-                FROM game_dlls
-                WHERE game_id = ?
-            """, (game_id,))
-
-            rows = cursor.fetchall()
-            refreshed_dlls = []
-            updates_needed = []
-
-            for row in rows:
-                dll_id = row[0]
-                dll_path = row[4]
-                stored_version = row[5]
-
-                # Check if file exists and read fresh version
-                fresh_version = None
-                if os.path.exists(dll_path):
-                    fresh_version = get_dll_version(dll_path)
-
-                # Track if update needed
-                if fresh_version and fresh_version != stored_version:
-                    updates_needed.append((fresh_version, dll_id))
-                    logger.debug(f"Version changed for {dll_path}: {stored_version} -> {fresh_version}")
-
-                # Build GameDLL with fresh version (or stored if file missing)
-                refreshed_dlls.append(GameDLL(
-                    id=dll_id,
-                    game_id=row[1],
-                    dll_type=row[2],
-                    dll_filename=row[3],
-                    dll_path=dll_path,
-                    current_version=fresh_version if fresh_version else stored_version,
-                    detected_at=db_timestamp(row[6])
-                ))
-
-            # Batch update changed versions
-            if updates_needed:
-                cursor.executemany("""
-                    UPDATE game_dlls
-                    SET current_version = ?
-                    WHERE id = ?
-                """, updates_needed)
-                conn.commit()
-                logger.info(f"Refreshed {len(updates_needed)} DLL version(s) for game_id {game_id}")
-
-            return refreshed_dlls
-
+            return self._batch_refresh_dll_versions([game_id])[game_id]
         except Exception as e:
             logger.error(f"Error refreshing DLL versions: {e}", exc_info=True)
-            conn.rollback()
             # Fall back to returning stored versions
             return self._get_dlls_for_game(game_id)
-        finally:
-            conn.close()
+
+    def batch_refresh_dll_versions_sync(self, game_ids: list[int]) -> dict[int, list[GameDLL]]:
+        """Re-read DLL versions for many games at once.
+
+        SYNC, for ThreadPoolExecutor / HyperParallelLoader. Per game the result
+        is exactly what :meth:`refresh_dll_versions_for_game` returns (every DLL
+        record of the game, including ones whose file is missing, which keep
+        their stored version), but:
+
+        * ONE query for all games instead of one per game;
+        * each file is ``os.stat``-ed, and ``get_dll_version`` (a PE parse) runs
+          only when (st_mtime_ns, st_size) differs from the stored fingerprint
+          or no fingerprint is stored yet;
+        * changed rows (new version and/or new fingerprint) are written with one
+          ``executemany`` in one transaction.
+
+        Every requested game id is present in the result (empty list if it has
+        no DLLs). On a database error, falls back to the stored DLL lists.
+        """
+        if not game_ids:
+            return {}
+        try:
+            return self._batch_refresh_dll_versions(game_ids)
+        except Exception as e:
+            logger.error(f"Error batch refreshing DLL versions: {e}", exc_info=True)
+            stored = self.batch_get_dlls_for_games_sync(game_ids)
+            return {gid: stored.get(gid, []) for gid in game_ids}
+
+    def _batch_refresh_dll_versions(self, game_ids: list[int]) -> dict[int, list[GameDLL]]:
+        """Worker for the two refresh entry points. Raises on DB errors."""
+        from dlss_updater import updater
+
+        conn = self._get_thread_connection()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, game_id, dll_type, dll_filename, dll_path, current_version,
+                   detected_at, file_mtime_ns, file_size
+            FROM game_dlls
+            WHERE game_id IN (SELECT value FROM json_each(?))
+            ORDER BY game_id, id
+        """, (_json_list(game_ids),))
+        rows = cursor.fetchall()
+
+        # Pass 1: stat everything, decide which files actually need a PE parse.
+        # A stat that fails is "file missing": the existing semantics keep the
+        # stored version and write nothing for it.
+        stats: list[tuple[int, int] | None] = []
+        to_read: list[int] = []  # indexes into rows
+        for i, row in enumerate(rows):
+            try:
+                st = os.stat(row[4])
+            except OSError:
+                stats.append(None)
+                continue
+            fingerprint = (st.st_mtime_ns, st.st_size)
+            stats.append(fingerprint)
+            if row[7] is None or row[8] is None or fingerprint != (row[7], row[8]):
+                to_read.append(i)
+
+        # Pass 2: PE-parse only the changed files. pefile is CPU-bound pure
+        # Python, so on the free-threaded build a small pool is a real speed-up
+        # when a game patch touched many DLLs at once.
+        fresh: dict[int, str | None] = {}
+        if len(to_read) >= 4:
+            from concurrent.futures import ThreadPoolExecutor
+
+            workers = min(len(to_read), os.cpu_count() or 4, 16)
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dll-ver") as pool:
+                versions = pool.map(updater.get_dll_version, [rows[i][4] for i in to_read])
+                fresh = dict(zip(to_read, versions))
+        else:
+            for i in to_read:
+                fresh[i] = updater.get_dll_version(rows[i][4])
+
+        result: dict[int, list[GameDLL]] = {gid: [] for gid in game_ids}
+        updates: list[tuple[str, int, int, int]] = []
+        for i, row in enumerate(rows):
+            dll_id, stored_version = row[0], row[5]
+            current = stored_version
+            if i in fresh:
+                fresh_version = fresh[i]
+                fingerprint = stats[i]
+                if fresh_version and fingerprint is not None:
+                    current = fresh_version
+                    if fresh_version != stored_version:
+                        logger.debug(
+                            f"Version changed for {row[4]}: {stored_version} -> {fresh_version}"
+                        )
+                    # Store the fingerprint even when the version is unchanged,
+                    # so the next refresh can skip this file.
+                    updates.append((fresh_version, fingerprint[0], fingerprint[1], dll_id))
+
+            result.setdefault(row[1], []).append(GameDLL(
+                id=dll_id,
+                game_id=row[1],
+                dll_type=row[2],
+                dll_filename=row[3],
+                dll_path=row[4],
+                current_version=current,
+                detected_at=db_timestamp(row[6]),
+            ))
+
+        if updates:
+            try:
+                cursor.executemany("""
+                    UPDATE game_dlls
+                    SET current_version = ?, file_mtime_ns = ?, file_size = ?
+                    WHERE id = ?
+                """, updates)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            logger.info(
+                f"Refreshed {len(updates)} DLL version(s) across {len(game_ids)} game(s) "
+                f"({len(rows) - len(to_read)} unchanged file(s) skipped)"
+            )
+
+        return result
+
+    def get_dll_fingerprints_sync(
+        self, dll_paths: list[str]
+    ) -> dict[str, tuple[int | None, int | None, str | None]]:
+        """Stored fingerprints for DLL paths, for skipping unchanged files.
+
+        SYNC, thread-local connection. Maps each ``dll_path`` that has a row
+        (the exact stored string; no case folding) to
+        ``(file_mtime_ns, file_size, current_version)``. Paths with no row are
+        absent. Any list length: the paths travel as one JSON parameter.
+        """
+        if not dll_paths:
+            return {}
+        conn = self._get_thread_connection()
+        try:
+            cursor = conn.execute("""
+                SELECT dll_path, file_mtime_ns, file_size, current_version
+                FROM game_dlls
+                WHERE dll_path IN (SELECT value FROM json_each(?))
+            """, (_json_list(dll_paths),))
+            return {row[0]: (row[1], row[2], row[3]) for row in cursor}
+        except Exception as e:
+            logger.error(f"Error getting DLL fingerprints: {e}", exc_info=True)
+            return {}
 
     # ===== Batch Operations (Performance Optimized) =====
 
@@ -2154,13 +2267,13 @@ class DatabaseManager:
 
             # Fetch all inserted/updated records
             paths = [g['path'] for g in games]
-            placeholders = ','.join('?' * len(paths))
+            in_json = _json_list(paths)
 
-            cursor.execute(f"""
+            cursor.execute("""
                 SELECT id, name, path, launcher, steam_app_id, last_scanned, created_at, resolution_source
                 FROM games
-                WHERE path IN ({placeholders})
-            """, paths)
+                WHERE path IN (SELECT value FROM json_each(?))
+            """, (in_json,))
 
             for row in cursor:  # Direct iteration
                 game = Game(
@@ -2190,7 +2303,9 @@ class DatabaseManager:
         Performance: O(1) transaction vs O(n) individual transactions
 
         Args:
-            dlls: List of DLL dicts with keys: game_id, dll_type, dll_filename, dll_path, current_version
+            dlls: List of DLL dicts with keys: game_id, dll_type, dll_filename, dll_path,
+                current_version, and optionally file_mtime_ns / file_size (the
+                file's st_mtime_ns / st_size when current_version was read)
 
         Returns:
             Number of DLLs upserted
@@ -2206,14 +2321,22 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
+            # file_mtime_ns / file_size are OPTIONAL keys: the (st_mtime_ns,
+            # st_size) the scanner observed when it read current_version.
             dll_data = [
-                (d['game_id'], d['dll_type'], d['dll_filename'], d['dll_path'], d.get('current_version'))
+                (
+                    d['game_id'], d['dll_type'], d['dll_filename'], d['dll_path'],
+                    d.get('current_version'), d.get('file_mtime_ns'), d.get('file_size'),
+                )
                 for d in dlls
             ]
 
             cursor.executemany("""
-                INSERT INTO game_dlls (game_id, dll_type, dll_filename, dll_path, current_version)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO game_dlls (
+                    game_id, dll_type, dll_filename, dll_path, current_version,
+                    file_mtime_ns, file_size
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dll_path) DO UPDATE SET
                     game_id = excluded.game_id,
                     dll_type = excluded.dll_type,
@@ -2222,7 +2345,11 @@ class DatabaseManager:
                     detected_at = CURRENT_TIMESTAMP,
                     -- Re-discovered, so it is no longer missing. This is the
                     -- heal for the offline-drive case (issue #281).
-                    missing_at = NULL
+                    missing_at = NULL,
+                    -- The fingerprint always travels with current_version: a
+                    -- caller that supplies none resets it to unknown (NULL).
+                    file_mtime_ns = excluded.file_mtime_ns,
+                    file_size = excluded.file_size
             """, dll_data)
 
             conn.commit()
@@ -2259,14 +2386,14 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
-            placeholders = ','.join('?' * len(game_ids))
+            in_json = _json_list(game_ids)
             # missing_at IS NULL — see _get_dlls_for_game (issue #281).
-            cursor.execute(f"""
+            cursor.execute("""
                 SELECT id, game_id, dll_type, dll_filename, dll_path, current_version, detected_at
                 FROM game_dlls
-                WHERE game_id IN ({placeholders}) AND missing_at IS NULL
+                WHERE game_id IN (SELECT value FROM json_each(?)) AND missing_at IS NULL
                 ORDER BY game_id, dll_type
-            """, game_ids)
+            """, (in_json,))
 
             # Group results by game_id
             result: dict[int, list[GameDLL]] = {gid: [] for gid in game_ids}
@@ -2308,8 +2435,8 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
-            placeholders = ','.join('?' * len(game_ids))
-            cursor.execute(f"""
+            in_json = _json_list(game_ids)
+            cursor.execute("""
                 SELECT
                     gd.game_id,
                     b.id, b.game_dll_id, g.name, gd.dll_filename,
@@ -2318,9 +2445,9 @@ class DatabaseManager:
                 FROM dll_backups b
                 INNER JOIN game_dlls gd ON b.game_dll_id = gd.id
                 INNER JOIN games g ON gd.game_id = g.id
-                WHERE gd.game_id IN ({placeholders}) AND b.is_active = 1
+                WHERE gd.game_id IN (SELECT value FROM json_each(?)) AND b.is_active = 1
                 ORDER BY gd.game_id, gd.dll_type, b.backup_created_at DESC
-            """, game_ids)
+            """, (in_json,))
 
             # Group results by game_id -> dll_type
             result: dict[int, dict[str, list[DLLBackup]]] = {gid: {} for gid in game_ids}
@@ -2733,7 +2860,7 @@ class DatabaseManager:
 
     def _insert_backup(self, backup_data: dict[str, Any]) -> int | None:
         """Insert backup (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -2762,8 +2889,6 @@ class DatabaseManager:
             logger.error(f"Error inserting backup: {e}", exc_info=True)
             conn.rollback()
             return None
-        finally:
-            conn.close()
 
     async def get_all_backups(self) -> list[DLLBackup]:
         """Get all active backups"""
@@ -2771,7 +2896,7 @@ class DatabaseManager:
 
     def _get_all_backups(self) -> list[DLLBackup]:
         """Get all backups (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -2806,60 +2931,142 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting backups: {e}", exc_info=True)
             return []
-        finally:
-            conn.close()
 
     async def get_backup_by_id(self, backup_id: int) -> DLLBackup | None:
         """Get backup by ID"""
         return await anyio.to_thread.run_sync(self._get_backup_by_id, backup_id, limiter=thread_io)
 
+    # Shared by _get_backup_by_id and get_backups_by_ids_sync.
+    #
+    # LEFT JOINs so ORPHANED backups (game_dlls/games rows deleted without
+    # CASCADE) are still resolvable by id. Without this, both delete_backup and
+    # restore_dll_from_backup — which fetch the row here first — would bail
+    # with "Backup not found" for orphans, leaving them permanently
+    # unmanageable. game_name/dll_filename are recovered from backup_path when
+    # their source rows are gone.
+    _BACKUP_BY_ID_SELECT = """
+        SELECT
+            b.id, b.game_dll_id, g.name, d.dll_filename,
+            b.backup_path, b.original_version, b.backup_created_at,
+            b.backup_size, b.is_active, b.was_added
+        FROM dll_backups b
+        LEFT JOIN game_dlls d ON b.game_dll_id = d.id
+        LEFT JOIN games g ON d.game_id = g.id
+    """
+
+    @staticmethod
+    def _row_to_resolved_backup(row) -> DLLBackup:
+        backup_path = row[4]
+        game_name = row[2] if row[2] is not None else _derive_orphan_game_label(backup_path)
+        dll_filename = row[3] if row[3] is not None else _derive_orphan_dll_filename(backup_path)
+        return DLLBackup(
+            id=row[0],
+            game_dll_id=row[1],
+            game_name=game_name,
+            dll_filename=dll_filename,
+            backup_path=backup_path,
+            original_version=row[5],
+            backup_created_at=db_timestamp(row[6]),
+            backup_size=row[7],
+            is_active=bool(row[8]),
+            was_added=bool(row[9]),
+        )
+
     def _get_backup_by_id(self, backup_id: int) -> DLLBackup | None:
         """Get backup by ID (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
-            # LEFT JOINs so ORPHANED backups (game_dlls/games rows deleted
-            # without CASCADE) are still resolvable by id. Without this, both
-            # delete_backup and restore_dll_from_backup — which fetch the row
-            # here first — would bail with "Backup not found" for orphans,
-            # leaving them permanently unmanageable. game_name/dll_filename are
-            # recovered from backup_path when their source rows are gone.
-            cursor.execute("""
-                SELECT
-                    b.id, b.game_dll_id, g.name, d.dll_filename,
-                    b.backup_path, b.original_version, b.backup_created_at,
-                    b.backup_size, b.is_active, b.was_added
-                FROM dll_backups b
-                LEFT JOIN game_dlls d ON b.game_dll_id = d.id
-                LEFT JOIN games g ON d.game_id = g.id
-                WHERE b.id = ?
-            """, (backup_id,))
-
+            cursor.execute(self._BACKUP_BY_ID_SELECT + " WHERE b.id = ?", (backup_id,))
             row = cursor.fetchone()
-            if row:
-                backup_path = row[4]
-                game_name = row[2] if row[2] is not None else _derive_orphan_game_label(backup_path)
-                dll_filename = row[3] if row[3] is not None else _derive_orphan_dll_filename(backup_path)
-                return DLLBackup(
-                    id=row[0],
-                    game_dll_id=row[1],
-                    game_name=game_name,
-                    dll_filename=dll_filename,
-                    backup_path=backup_path,
-                    original_version=row[5],
-                    backup_created_at=db_timestamp(row[6]),
-                    backup_size=row[7],
-                    is_active=bool(row[8]),
-                    was_added=bool(row[9]),
-                )
-            return None
+            return self._row_to_resolved_backup(row) if row else None
 
         except Exception as e:
             logger.error(f"Error getting backup by ID: {e}", exc_info=True)
             return None
-        finally:
-            conn.close()
+
+    def get_backups_by_ids_sync(self, backup_ids: list[int]) -> dict[int, DLLBackup]:
+        """Batch :meth:`get_backup_by_id`: one query for many ids.
+
+        SYNC, thread-local connection. Same per-row result as
+        ``get_backup_by_id`` (orphans resolved, inactive rows included); ids
+        with no row are absent from the dict.
+        """
+        if not backup_ids:
+            return {}
+        conn = self._get_thread_connection()
+        try:
+            cursor = conn.execute(
+                self._BACKUP_BY_ID_SELECT + " WHERE b.id IN (SELECT value FROM json_each(?))",
+                (_json_list(backup_ids),),
+            )
+            return {row[0]: self._row_to_resolved_backup(row) for row in cursor}
+        except Exception as e:
+            logger.error(f"Error batch getting backups by ID: {e}", exc_info=True)
+            return {}
+
+    def record_backup_sync(
+        self,
+        dll_path: str,
+        backup_path: str,
+        original_version: str | None,
+        backup_size: int,
+        was_added: bool = False,
+    ) -> int | None:
+        """Record a new backup for a DLL in ONE write transaction.
+
+        Looks up the game_dlls row by ``dll_path``, retires that DLL's previous
+        active backups, and inserts the new row — atomically, so a concurrent
+        reader never sees the DLL with zero or two active backups, and the hot
+        update path pays for one transaction instead of three.
+
+        Do the file I/O (version read, stat) BEFORE calling this; the write lock
+        is held for the duration of the transaction.
+
+        Returns the new backup id, or None when no game_dlls row exists for
+        ``dll_path`` or on error.
+        """
+        conn = self._get_thread_connection()
+        try:
+            # IMMEDIATE: take the write lock up front so the lookup and the
+            # writes see one consistent snapshot (no read->write upgrade race).
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id FROM game_dlls WHERE dll_path = ?", (dll_path,)
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                logger.warning(f"No game DLL record found for {dll_path}, cannot record backup metadata")
+                return None
+            game_dll_id = row[0]
+
+            retired = conn.execute(
+                "UPDATE dll_backups SET is_active = 0 WHERE game_dll_id = ? AND is_active = 1",
+                (game_dll_id,),
+            ).rowcount
+            backup_id = conn.execute("""
+                INSERT INTO dll_backups (
+                    game_dll_id, backup_path, original_version, backup_size, was_added
+                )
+                VALUES (?, ?, ?, ?, ?)
+                RETURNING id
+            """, (
+                game_dll_id, backup_path, original_version, backup_size, 1 if was_added else 0,
+            )).fetchone()[0]
+            conn.commit()
+
+            if retired > 0:
+                logger.info(f"Marked {retired} old backup(s) as inactive for game_dll_id {game_dll_id}")
+            return backup_id
+
+        except Exception as e:
+            logger.error(f"Error recording backup: {e}", exc_info=True)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return None
 
     async def mark_backup_inactive(self, backup_id: int):
         """Mark backup as inactive"""
@@ -2867,7 +3074,7 @@ class DatabaseManager:
 
     def _mark_backup_inactive(self, backup_id: int):
         """Mark backup inactive (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -2882,8 +3089,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error marking backup inactive: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def mark_old_backups_inactive(self, game_dll_id: int):
         """Mark all existing backups for a game DLL as inactive"""
@@ -2891,7 +3096,7 @@ class DatabaseManager:
 
     def _mark_old_backups_inactive(self, game_dll_id: int):
         """Mark old backups inactive (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -2910,8 +3115,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error marking old backups inactive: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def mark_backup_restored(self, backup_id: int):
         """Mark backup as inactive AND record the restore timestamp.
@@ -2923,7 +3126,7 @@ class DatabaseManager:
 
     def _mark_backup_restored(self, backup_id: int):
         """Mark backup restored (runs in thread)."""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -2939,8 +3142,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error marking backup restored: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def record_post_update_version(self, dll_path: str, post_update_version: str):
         """Record the version a DLL was updated to, on the most recent active backup.
@@ -2959,7 +3160,7 @@ class DatabaseManager:
         """
         if not post_update_version:
             return
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -2979,8 +3180,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error recording post-update version: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def get_flagged_dll_versions(
         self,
@@ -3078,7 +3277,7 @@ class DatabaseManager:
 
     def _cleanup_duplicate_backups(self):
         """Cleanup duplicate backups (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3117,8 +3316,6 @@ class DatabaseManager:
             logger.error(f"Error cleaning up duplicate backups: {e}", exc_info=True)
             conn.rollback()
             return 0
-        finally:
-            conn.close()
 
     async def delete_all_backups(self):
         """Mark all active backups as inactive"""
@@ -3126,7 +3323,7 @@ class DatabaseManager:
 
     def _delete_all_backups(self):
         """Delete all backups (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3147,8 +3344,6 @@ class DatabaseManager:
             logger.error(f"Error deleting all backups: {e}", exc_info=True)
             conn.rollback()
             return 0
-        finally:
-            conn.close()
 
     # ===== Update History Operations =====
 
@@ -3158,7 +3353,7 @@ class DatabaseManager:
 
     def _record_update_history(self, history_data: dict[str, Any]):
         """Record update history (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3177,8 +3372,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error recording update history: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     # ===== Steam Integration Operations =====
 
@@ -3188,7 +3381,7 @@ class DatabaseManager:
 
     def _upsert_steam_app(self, app_id: int, name: str):
         """Upsert Steam app (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3205,8 +3398,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error upserting Steam app: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def find_steam_app_by_name(self, game_name: str) -> int | None:
         """Find Steam app ID by game name"""
@@ -3214,7 +3405,7 @@ class DatabaseManager:
 
     def _find_steam_app_by_name(self, game_name: str) -> int | None:
         """Find Steam app by name (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3248,8 +3439,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error finding Steam app by name: {e}", exc_info=True)
             return None
-        finally:
-            conn.close()
 
     async def get_steam_app_list_timestamp(self) -> datetime | None:
         """Get timestamp of last Steam app list update"""
@@ -3257,7 +3446,7 @@ class DatabaseManager:
 
     def _get_steam_app_list_timestamp(self) -> datetime | None:
         """Get Steam app list timestamp (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3273,8 +3462,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting Steam app list timestamp: {e}", exc_info=True)
             return None
-        finally:
-            conn.close()
 
     async def cache_steam_image(self, app_id: int, local_path: str):
         """Cache Steam image metadata"""
@@ -3282,7 +3469,7 @@ class DatabaseManager:
 
     def _cache_steam_image(self, app_id: int, local_path: str):
         """Cache Steam image (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3307,8 +3494,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error caching Steam image: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def get_cached_image_path(self, app_id: int) -> str | None:
         """Get cached image path for Steam app"""
@@ -3355,11 +3540,11 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
-            placeholders = ','.join('?' * len(app_ids))
-            cursor.execute(f"""
+            in_json = _json_list(app_ids)
+            cursor.execute("""
                 SELECT steam_app_id, local_path FROM steam_images
-                WHERE steam_app_id IN ({placeholders}) AND fetch_failed = 0
-            """, app_ids)
+                WHERE steam_app_id IN (SELECT value FROM json_each(?)) AND fetch_failed = 0
+            """, (in_json,))
 
             result = {}
             for row in cursor:
@@ -3423,24 +3608,19 @@ class DatabaseManager:
         cursor = conn.cursor()
         result: dict[int, int] = {}
 
-        # Chunk IN lists to stay under SQLite's parameter limit (999 on older
-        # builds, 32766 on 3.32+). 900 is safe everywhere.
-        CHUNK = 900
-
+        # One JSON parameter, so no chunking is needed to stay under SQLite's
+        # bound-parameter limit however many ids there are.
         try:
-            for i in range(0, len(game_ids), CHUNK):
-                chunk = game_ids[i:i + CHUNK]
-                placeholders = ",".join("?" * len(chunk))
-                cursor.execute(
-                    f"""
-                    SELECT id, steam_app_id
-                    FROM games
-                    WHERE id IN ({placeholders}) AND steam_app_id IS NOT NULL
-                    """,
-                    chunk,
-                )
-                for row in cursor.fetchall():
-                    result[row[0]] = row[1]
+            cursor.execute(
+                """
+                SELECT id, steam_app_id
+                FROM games
+                WHERE id IN (SELECT value FROM json_each(?)) AND steam_app_id IS NOT NULL
+                """,
+                (_json_list(game_ids),),
+            )
+            for row in cursor.fetchall():
+                result[row[0]] = row[1]
             return result
         except Exception as e:
             logger.error(f"Error batch getting app ids for games: {e}", exc_info=True)
@@ -3544,11 +3724,12 @@ class DatabaseManager:
     def _upsert_steam_apps(self, apps: list[tuple[int, str, str, str]]) -> int:
         """Bulk upsert Steam apps (runs in thread).
 
-        Keeps a DEDICATED connection (not the thread-local one) so the large
-        multi-batch write with its own commit cadence does not interfere with
-        the reusable read connection's transaction state.
+        Commits after every batch and rolls back on error, so it leaves the
+        thread-local connection with no open transaction. For a full reload of
+        the app list prefer :meth:`replace_steam_apps`, which skips the per-row
+        FTS triggers entirely.
         """
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3580,8 +3761,6 @@ class DatabaseManager:
             logger.error(f"Error upserting Steam apps: {e}", exc_info=True)
             conn.rollback()
             return 0
-        finally:
-            conn.close()
 
     async def search_steam_app(self, query: str, limit: int = 10) -> list[tuple[int, str]]:
         """
@@ -3737,10 +3916,10 @@ class DatabaseManager:
     def _clear_steam_apps(self):
         """Clear all Steam apps (runs in thread).
 
-        Keeps a DEDICATED connection (bulk delete cascades through the FTS5
-        triggers); the shared pragma init is applied for consistency.
+        The bulk delete fires the FTS5 delete trigger per row; for a full
+        reload use :meth:`replace_steam_apps` instead.
         """
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3750,8 +3929,80 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error clearing Steam apps: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
+
+    async def replace_steam_apps(self, apps: list[tuple[int, str, str, str]]) -> int:
+        """Replace the whole Steam app list in ONE transaction.
+
+        The fast path for a full app-list refresh (instead of ``clear_steam_apps``
+        followed by ``upsert_steam_apps``): the FTS sync triggers are dropped, the
+        table is emptied and bulk-loaded, the FTS index is rebuilt once from the
+        content table, and the triggers are recreated — all atomically, so a
+        concurrent search sees either the old list or the new one, never an
+        empty or half-indexed table. A one-pass ``'rebuild'`` is far cheaper than
+        firing a delete + insert trigger for each of ~200K rows.
+
+        Args:
+            apps: Same shape ``upsert_steam_apps`` takes — tuples of
+                (appid, name, name_normalized, name_search). Duplicate appids are
+                collapsed, last one wins (what INSERT OR REPLACE did).
+
+        Returns:
+            Number of distinct apps stored; 0 on error (the previous list is then
+            left intact) or when ``apps`` is empty (an empty download never
+            wipes the existing list).
+        """
+        if not apps:
+            return 0
+        return await anyio.to_thread.run_sync(self.replace_steam_apps_sync, apps, limiter=thread_io)
+
+    def replace_steam_apps_sync(self, apps: list[tuple[int, str, str, str]]) -> int:
+        """Sync body of :meth:`replace_steam_apps` (thread-local connection)."""
+        if not apps:
+            return 0
+
+        # Dedupe by appid (last wins), then insert in appid order so every
+        # insert appends to the rowid B-tree instead of splitting pages.
+        by_appid = {app[0]: app for app in apps}
+        rows = [by_appid[appid] for appid in sorted(by_appid)]
+
+        conn = self._get_thread_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for name in _STEAM_FTS_TRIGGER_NAMES:
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            # No WHERE and no triggers: SQLite's truncate optimisation applies.
+            conn.execute("DELETE FROM steam_apps")
+            conn.executemany(
+                "INSERT INTO steam_apps (appid, name, name_normalized, name_search) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            conn.execute("INSERT INTO steam_apps_fts(steam_apps_fts) VALUES('rebuild')")
+            for trigger_sql in _STEAM_FTS_TRIGGERS_SQL:
+                conn.execute(trigger_sql)
+            conn.commit()
+        except Exception as e:
+            logger.error(f"Error replacing Steam apps: {e}", exc_info=True)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return 0
+
+        # Merge the freshly built FTS b-trees into one segment for faster
+        # MATCH. Separate transaction: the new list is already committed, so a
+        # failure here costs only query speed.
+        try:
+            conn.execute("INSERT INTO steam_apps_fts(steam_apps_fts) VALUES('optimize')")
+            conn.commit()
+        except Exception as e:
+            logger.debug(f"FTS optimize after Steam app reload failed: {e}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+        logger.info(f"Replaced Steam app list with {len(rows)} apps")
+        return len(rows)
 
     # ===== Per-Game Backup Operations =====
 
@@ -3769,7 +4020,7 @@ class DatabaseManager:
 
     def _get_backups_for_game(self, game_id: int) -> list[GameDLLBackup]:
         """Get backups for game (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3806,8 +4057,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting backups for game {game_id}: {e}", exc_info=True)
             return []
-        finally:
-            conn.close()
 
     async def game_has_backups(self, game_id: int) -> bool:
         """
@@ -3825,7 +4074,7 @@ class DatabaseManager:
 
     def _game_has_backups(self, game_id: int) -> bool:
         """Check if game has backups (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3845,8 +4094,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error checking backups for game {game_id}: {e}", exc_info=True)
             return False
-        finally:
-            conn.close()
 
     async def get_game_backup_summary(self, game_id: int) -> GameBackupSummary | None:
         """
@@ -3864,7 +4111,7 @@ class DatabaseManager:
 
     def _get_game_backup_summary(self, game_id: int) -> GameBackupSummary | None:
         """Get game backup summary (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3912,8 +4159,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting backup summary for game {game_id}: {e}", exc_info=True)
             return None
-        finally:
-            conn.close()
 
     async def get_backups_grouped_by_dll_type(self, game_id: int) -> dict[str, list[DLLBackup]]:
         """
@@ -3931,7 +4176,7 @@ class DatabaseManager:
 
     def _get_backups_grouped_by_dll_type(self, game_id: int) -> dict[str, list[DLLBackup]]:
         """Get backups grouped by DLL type (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -3939,7 +4184,7 @@ class DatabaseManager:
                 SELECT
                     b.id, b.game_dll_id, g.name, gd.dll_filename,
                     b.backup_path, b.original_version, b.backup_created_at,
-                    b.backup_size, b.is_active, gd.dll_type
+                    b.backup_size, b.is_active, gd.dll_type, b.was_added
                 FROM dll_backups b
                 INNER JOIN game_dlls gd ON b.game_dll_id = gd.id
                 INNER JOIN games g ON gd.game_id = g.id
@@ -3947,6 +4192,10 @@ class DatabaseManager:
                 ORDER BY gd.dll_type, b.backup_created_at DESC
             """, (game_id,))
 
+            # Rows are complete DLLBackup records (was_added included), the same
+            # values get_backup_by_id returns for a linked backup, so
+            # restore_group_for_game can hand them straight to the restore
+            # instead of re-fetching each one by id.
             grouped: dict[str, list[DLLBackup]] = {}
             for row in cursor.fetchall():
                 dll_type = row[9]
@@ -3959,7 +4208,8 @@ class DatabaseManager:
                     original_version=row[5],
                     backup_created_at=db_timestamp(row[6]),
                     backup_size=row[7],
-                    is_active=bool(row[8])
+                    is_active=bool(row[8]),
+                    was_added=bool(row[10]),
                 )
 
                 if dll_type not in grouped:
@@ -3971,8 +4221,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting grouped backups for game {game_id}: {e}", exc_info=True)
             return {}
-        finally:
-            conn.close()
 
     async def get_games_with_backups(self) -> list[GameWithBackupCount]:
         """
@@ -4125,13 +4373,13 @@ class DatabaseManager:
             result = {gid: False for gid in game_ids}
 
             # Query for games that DO have active backups
-            placeholders = ','.join('?' * len(game_ids))
-            cursor.execute(f"""
+            in_json = _json_list(game_ids)
+            cursor.execute("""
                 SELECT DISTINCT gd.game_id
                 FROM dll_backups b
                 INNER JOIN game_dlls gd ON b.game_dll_id = gd.id
-                WHERE gd.game_id IN ({placeholders}) AND b.is_active = 1
-            """, game_ids)
+                WHERE gd.game_id IN (SELECT value FROM json_each(?)) AND b.is_active = 1
+            """, (in_json,))
 
             # Mark games with backups as True
             for row in cursor.fetchall():
@@ -4291,15 +4539,17 @@ class DatabaseManager:
         launcher: str | None,
         result_count: int
     ):
-        """Add search history (runs in thread)"""
-        conn = self._new_connection()
+        """Add search history (runs in thread) - uses thread-local connection"""
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
-            # First, delete any existing entry with same query (case-insensitive)
+            # First, delete any existing entry with same query (case-insensitive).
+            # COLLATE NOCASE folds ASCII case exactly like the old LOWER()=LOWER()
+            # did, but can probe idx_search_history_query_nocase.
             cursor.execute("""
                 DELETE FROM search_history
-                WHERE LOWER(query) = LOWER(?)
+                WHERE query = ? COLLATE NOCASE
             """, (query.strip(),))
 
             # Insert new entry
@@ -4323,8 +4573,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error adding search history: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     async def add_search_history_batch(
         self,
@@ -4361,7 +4609,7 @@ class DatabaseManager:
         try:
             # Deduplicate: drop any existing rows for these queries (case-insensitive).
             cursor.executemany(
-                "DELETE FROM search_history WHERE LOWER(query) = LOWER(?)",
+                "DELETE FROM search_history WHERE query = ? COLLATE NOCASE",
                 [(q.strip(),) for q, _launcher, _rc in entries],
             )
 
@@ -4404,7 +4652,7 @@ class DatabaseManager:
 
     def _get_search_history(self, limit: int) -> list[dict[str, Any]]:
         """Get search history (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -4429,8 +4677,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting search history: {e}", exc_info=True)
             return []
-        finally:
-            conn.close()
 
     async def clear_search_history(self):
         """Clear all search history."""
@@ -4438,7 +4684,7 @@ class DatabaseManager:
 
     def _clear_search_history(self):
         """Clear search history (runs in thread)"""
-        conn = self._new_connection()
+        conn = self._get_thread_connection()
         cursor = conn.cursor()
 
         try:
@@ -4448,8 +4694,6 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error clearing search history: {e}", exc_info=True)
             conn.rollback()
-        finally:
-            conn.close()
 
     # ===== Steam Resolution Operations =====
 
@@ -4588,10 +4832,10 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
-            placeholders = ','.join('?' * len(app_ids))
+            in_json = _json_list(app_ids)
             cursor.execute(
-                f"UPDATE steam_images SET fetch_failed = 0 WHERE steam_app_id IN ({placeholders})",
-                app_ids
+                "UPDATE steam_images SET fetch_failed = 0 WHERE steam_app_id IN (SELECT value FROM json_each(?))",
+                (in_json,)
             )
             conn.commit()
             count = cursor.rowcount
@@ -4630,19 +4874,19 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
-            placeholders = ','.join('?' * len(app_ids))
+            in_json = _json_list(app_ids)
 
             # Get file paths before deleting rows
             cursor.execute(
-                f"SELECT local_path FROM steam_images WHERE steam_app_id IN ({placeholders})",
-                app_ids
+                "SELECT local_path FROM steam_images WHERE steam_app_id IN (SELECT value FROM json_each(?))",
+                (in_json,)
             )
             paths = [row[0] for row in cursor.fetchall() if row[0]]
 
             # Delete DB rows
             cursor.execute(
-                f"DELETE FROM steam_images WHERE steam_app_id IN ({placeholders})",
-                app_ids
+                "DELETE FROM steam_images WHERE steam_app_id IN (SELECT value FROM json_each(?))",
+                (in_json,)
             )
             conn.commit()
             db_count = cursor.rowcount
