@@ -7,6 +7,7 @@ Theme-aware: responds to light/dark mode changes
 import logging
 import flet as ft
 
+from dlss_updater.ui_flet.components.dialogs import close_dialog
 from dlss_updater.auto_updater import check_for_updates_async, get_platform_name
 from dlss_updater.linux_paths import is_flathub
 from dlss_updater.version import __version__
@@ -58,7 +59,7 @@ class AppUpdateDialog(ThemeAwareMixin):
                     padding=ft.Padding.all(16),
                 ),
                 actions=[
-                    ft.TextButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                    ft.TextButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
                 ],
                 bgcolor=MD3Colors.get_surface(is_dark),
             )
@@ -100,6 +101,7 @@ class AppUpdateDialog(ThemeAwareMixin):
             if is_update_available:
                 # Update available
                 async def open_download(e):
+                    ft.context.disable_auto_update()
                     self._page_ref.pop_dialog()
                     await open_url_async(download_url)
 
@@ -143,7 +145,7 @@ class AppUpdateDialog(ThemeAwareMixin):
                     ),
                     bgcolor=MD3Colors.get_surface(is_dark),
                     actions=[
-                        ft.TextButton("Later", on_click=lambda e: self._page_ref.pop_dialog()),
+                        ft.TextButton("Later", on_click=lambda e: close_dialog(self._page_ref)),
                         ft.FilledButton("Download", on_click=open_download),
                     ],
                 )
@@ -161,7 +163,7 @@ class AppUpdateDialog(ThemeAwareMixin):
                     ),
                     bgcolor=MD3Colors.get_surface(is_dark),
                     actions=[
-                        ft.FilledButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                        ft.FilledButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
                     ],
                 )
                 self._page_ref.show_dialog(no_update_dialog)
@@ -183,7 +185,7 @@ class AppUpdateDialog(ThemeAwareMixin):
                 ),
                 bgcolor=MD3Colors.get_surface(is_dark),
                 actions=[
-                    ft.FilledButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                    ft.FilledButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
                 ],
             )
             self._page_ref.show_dialog(error_dialog)

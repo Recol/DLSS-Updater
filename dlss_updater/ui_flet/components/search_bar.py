@@ -84,7 +84,7 @@ class GameSearchBar(ft.Container):
         self._collapsed_button = ft.IconButton(
             icon=ft.Icons.SEARCH,
             icon_size=20,
-            tooltip="Search games",
+            tooltip="Search games (Ctrl+F)",
             on_click=self._on_expand_click,
             width=self.COLLAPSED_SIZE,
             height=self.COLLAPSED_SIZE,
@@ -293,6 +293,13 @@ class GameSearchBar(ft.Container):
 
     def get_value(self) -> str:
         return self._bar.value or ""
+
+    async def open(self):
+        """Expand if collapsed, then focus."""
+        if self._is_expanded:
+            await self._bar.focus()
+        else:
+            await self._on_expand_click(None)
 
     def focus(self):
         # ft.SearchBar.focus() is async — schedule it so callers stay sync

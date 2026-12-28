@@ -90,10 +90,9 @@ def test_memo_rebuilds_when_the_library_changes(steam_root):
 
 
 def test_scan_steam_fast_fills_the_app_id_map_tier1_reads(steam_root, monkeypatch, parse_counter):
-    monkeypatch.setattr(scanner, "get_steam_manual_paths", lambda: [])
     app_id_map: dict[str, int] = {}
 
-    dlls = anyio.run(scanner.scan_steam_fast, str(steam_root), ["nvngx_dlss.dll"], app_id_map)
+    dlls = anyio.run(scanner.scan_steam_fast, [steam_root], [], ["nvngx_dlss.dll"], app_id_map)
 
     assert len(dlls) == 1
     parses_after_scan = len(parse_counter)

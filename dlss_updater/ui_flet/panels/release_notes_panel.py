@@ -59,6 +59,11 @@ class ReleaseNotesPanel(ThemeAwareMixin, PanelContentBase):
         """Panel width in pixels."""
         return 600
 
+    @property
+    def show_footer(self) -> bool:
+        """Read-only: nothing to save or cancel."""
+        return False
+
     def _load_notes(self) -> str:
         """
         Load release notes from file.

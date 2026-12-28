@@ -9,6 +9,7 @@ Toggle NVIDIA DLSS debug overlay.
 import logging
 import flet as ft
 
+from dlss_updater.ui_flet.components.dialogs import close_dialog
 from dlss_updater.registry_utils import get_dlss_overlay_state, set_dlss_overlay_state
 from dlss_updater.platform_utils import FEATURES, IS_LINUX
 from dlss_updater.ui_flet.theme.theme_aware import ThemeAwareMixin, get_theme_registry
@@ -53,6 +54,7 @@ class DLSSOverlayDialog(ThemeAwareMixin):
 
     def _close_dialog(self, e=None):
         """Close dialog and unregister from theme system."""
+        ft.context.disable_auto_update()
         self._unregister_theme_aware()
         if self.dialog:
             self._page_ref.pop_dialog()
@@ -186,13 +188,14 @@ class DLSSOverlayDialog(ThemeAwareMixin):
             ),
             bgcolor=MD3Colors.get_surface(is_dark),
             actions=[
-                ft.FilledButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                ft.FilledButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
             ],
         )
         self._page_ref.show_dialog(dialog)
 
     async def _on_copy_clicked(self, e):
         """Copy launch options to clipboard (Linux)"""
+        ft.context.disable_auto_update()
         is_dark = self._registry.is_dark
         launch_opts = f"{self.LINUX_OVERLAY_ENV} %command%"
         try:

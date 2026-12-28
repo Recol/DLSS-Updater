@@ -1,3 +1,45 @@
+Version 5.4.0:
+Added:
+  - All your Steam libraries are now found automatically, however many drives
+    they are on. The app reads Steam's own library list on every scan, so new
+    libraries appear by themselves. (#370)
+  - Steam libraries can be switched off one by one. Games in a library that is
+    off are hidden and are not scanned or updated; their backups are kept.
+  - Each launcher has a folder list: click its card or "Manage folders" to see
+    every folder, how many games are in it and whether it can be reached, and
+    to open, add or remove folders.
+  - Game search forgives typos: when nothing matches what you typed, it shows
+    the closest names ("wicher" finds The Witcher 3).
+  - Keyboard shortcuts: Ctrl+F searches your games, F5 scans for games.
+  - The empty Games page has a "Scan for games" button, and a search or filter
+    that hides every game now says so.
+Changed:
+  - Removed the limit of 5 folders per launcher.
+  - Removing a folder now hides its games right away. Their backups are kept,
+    and adding the folder back brings the games back.
+  - Launcher cards lift slightly under the pointer, like the home page's cards.
+  - Updated the UI framework (Flet) from 1.1.4 to 1.2.2, built on Flutter 3.50.
+  - Updated the other bundled libraries to their latest releases, including
+    rapidfuzz 4.0.1, niquests 3.21.6, platformdirs 4.16.0 and nvidia-ml-py
+    13.620.70.
+Fixed:
+  - Steam libraries could be missed when the Steam install itself wasn't the
+    first folder in the list.
+  - Removing a Steam library from the app had no effect: the next scan found
+    it again. Switch the library off instead.
+  - Auto-Detect said every path was already configured when it had really run
+    into the folder limit.
+  - Typing and closing dialogs could lag with large libraries, because every
+    key press redrew the whole page.
+  - The Games page did not pick up new games after a scan until it was
+    refreshed.
+  - The Release Notes panel no longer shows Cancel and Save buttons.
+  - The Linux "Add Folder" dialog never showed its error messages.
+  - DLL version badges were cut off in a launcher's game list when it had more
+    than 20 games.
+  - A window that was maximized when the app closed no longer drops back to its
+    normal size at startup.
+
 Version 5.3.0:
 Changed:
   - Rescans are much faster. The app remembers each DLL's size and modified

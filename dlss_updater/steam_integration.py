@@ -851,7 +851,7 @@ class SteamIntegration:
         try:
             from .scanner import get_steam_install_path
 
-            steam_path = get_steam_install_path()
+            steam_path = await anyio.to_thread.run_sync(get_steam_install_path, limiter=thread_io)
             if not steam_path:
                 logger.debug("Cannot detect Steam ID: Steam installation not found")
                 return None

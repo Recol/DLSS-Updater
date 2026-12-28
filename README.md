@@ -117,7 +117,7 @@ Cross-platform on **Windows and Linux**, with detection for the launchers below:
 
 | Launcher | Windows | Linux | Notes |
 |---|:---:|:---:|---|
-| Steam | ✅ | ✅ | Includes Proton games on Linux |
+| Steam | ✅ | ✅ | Finds every library on every drive automatically; switch off any you want left alone. Includes Proton games on Linux |
 | Epic Games Launcher | ✅ | ✅ | |
 | GOG Galaxy | ✅ | ✅ | |
 | Ubisoft Connect | ✅ | ✅ | |
@@ -145,6 +145,7 @@ Cross-platform on **Windows and Linux**, with detection for the launchers below:
 - **DirectStorage** (Windows only)
 - Update everything at once, or update individual binaries for a specific game
 - **Choose what "update everything" means** — the caret beside *Start Update* (and beside the Hub's *Update all*) opens a menu of technologies. Untick the ones you want left alone and the run skips them; the caret shows a count whenever the run is narrower than everything. The choice applies to **that run only** and then reverts to your saved preferences, so a one-off "only DLSS this time" never quietly becomes permanent — use *Make this my default* to write it to **Update Preferences** instead. Both menus share one scope, so narrowing on the Hub shows up on the Launchers bar and vice versa
+- **Find a game fast** — Ctrl+F opens the game search from anywhere, and it forgives typos. F5 scans for games
 - **Update a hand-picked set** — hover any game card in the **Games** view to reveal its checkbox, tick the games you want, then hit *Update selected*. **Select all** takes every game visible in the current launcher tab, so "update just this launcher" is one click away. The selection carries across launcher tabs and filters, and the run reports one summary rather than a dialog per game
 
 </details>

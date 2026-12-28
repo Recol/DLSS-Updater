@@ -85,7 +85,7 @@ def _fast_loop_factory():
 def _run_flet_app(main_coro_fn) -> None:
     """Equivalent of ``ft.run(main)`` that runs on the fast event loop.
 
-    ``ft.run`` (flet 1.1.4, flet/app.py) only applies FLET_LOG_LEVEL, handles
+    ``ft.run`` (flet 1.2.2, flet/app.py) only applies FLET_LOG_LEVEL, handles
     pyodide/ASGI export (neither applies to a desktop build) and coerces enum
     arguments we don't pass, then calls ``asyncio.run(run_async(...))``. So
     this replicates the logging step and calls ``ft.run_async`` directly with

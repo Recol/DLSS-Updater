@@ -1964,6 +1964,7 @@ class GameCard(ThemeAwareMixin, ft.Card):
 
     async def _on_copy_path_clicked(self, e):
         """Copy game path(s) to clipboard with snackbar confirmation"""
+        ft.context.disable_auto_update()
         is_dark = self._registry.is_dark
 
         # Copy all paths, one per line

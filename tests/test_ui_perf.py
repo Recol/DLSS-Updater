@@ -98,6 +98,8 @@ def _vis_view(cards, launcher) -> Any:
         _filter_has_backups=False,
     )
     view._get_current_launcher = lambda: launcher
+    view._find_fuzzy_cards = lambda: set()
+    view._sync_no_matches = lambda matching: False
     view._card_passes_filters = lambda card: GamesView._card_passes_filters(view, card)
     return view
 

@@ -36,7 +36,7 @@ class SlidePanel(ThemeAwareMixin):
     - Semi-transparent scrim overlay (click to dismiss)
     - Header with title, subtitle, and close button
     - Scrollable content area
-    - Footer with Cancel/Save buttons
+    - Footer with Cancel/Save buttons (unless the content opts out)
     - ESC key to dismiss
     - Responsive width clamping (400-600px, max 90% viewport)
     """
@@ -110,12 +110,12 @@ class SlidePanel(ThemeAwareMixin):
         # Build content area (scrollable)
         content_area = self._build_content_area()
 
-        # Build footer
-        footer = self._build_footer()
-
         # Panel container with all sections
+        sections = [header, content_area]
+        if self.content.show_footer:
+            sections.append(self._build_footer())
         panel_column = ft.Column(
-            controls=[header, content_area, footer],
+            controls=sections,
             spacing=0,
             expand=True,
         )

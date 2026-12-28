@@ -1,42 +1,41 @@
 """
-LauncherGamesPanel - Detected games list for a single launcher
-Slide panel content shown when a LauncherCard's banner is tapped (Option B
-banner-card grid design — see launcher_card.py). Migrated from the old
-inline ExpansionTile game list (Option A) so the launcher grid stays a
-compact, uniform-height set of banner cards instead of expanding rows.
+LauncherGamesPanel - Folders and detected games for a single launcher
+Slide panel content shown when a LauncherCard's banner or "Manage folders"
+button is tapped. Folder changes apply immediately, so there is no Save footer.
 """
 
 import logging
+from typing import TYPE_CHECKING
 
 import flet as ft
 
+from dlss_updater.config import LauncherPathName
+from dlss_updater.launcher_folders import LauncherFolder, count_games_in_folder
 from dlss_updater.models import GameCardData
 from dlss_updater.ui_flet.components.slide_panel import PanelContentBase
 from dlss_updater.ui_flet.theme.colors import MD3Colors
 from dlss_updater.ui_flet.theme.theme_aware import ThemeAwareMixin, get_theme_registry
 
+if TYPE_CHECKING:
+    from dlss_updater.ui_flet.components.launcher_card import LauncherCard
+
 
 class LauncherGamesPanel(ThemeAwareMixin, PanelContentBase):
     """
-    Read-only panel listing the games detected for one launcher.
+    Lists one launcher's folders (with add/remove/open, and an on/off switch
+    for libraries Steam reports) above the games detected in them.
 
-    Data flows in at construction time (``games_data``) — the caller
-    (LauncherCard._open_games_panel()) already holds the list handed to it
-    by main_view's ``card.set_games(...)`` call, so no extra query is made
-    here; this panel is purely presentational, matching ReleaseNotesPanel's
-    "read-only, Save just closes" convention.
+    The card owns the data and performs every change; it calls ``refresh()``
+    on the panel afterwards.
     """
 
-    # Virtualization threshold - ListView kicks in above this count (migrated
-    # from the old LauncherCard._create_game_tile()/set_games() logic).
+    # Above this many games the list becomes a ListView, which only builds the
+    # tiles on screen. No item_extent: a tile's height depends on how many rows
+    # its DLL badges wrap onto, and a fixed extent cut the badges off.
     VIRTUALIZATION_THRESHOLD = 20
-    # Fixed tile height for virtualization (enables ListView optimization)
-    GAME_TILE_HEIGHT = 44
-    # Cap on the virtualized ListView's own height — the panel's outer content
-    # area already scrolls (see SlidePanel._build_content_area()), so this
-    # just keeps a single very long list from making the ListView itself
-    # unreasonably tall; ~13 rows visible before it scrolls internally.
-    _LIST_MAX_HEIGHT = 560
+    # The panel's outer content area already scrolls, so a long ListView gets
+    # its own bounded viewport.
+    _LIST_HEIGHT = 560
 
     def __init__(
         self,
@@ -44,7 +43,7 @@ class LauncherGamesPanel(ThemeAwareMixin, PanelContentBase):
         logger: logging.Logger,
         launcher_name: str,
         accent: str,
-        games_data: list[GameCardData] | None,
+        card: "LauncherCard",
     ):
         """
         Args:
@@ -52,7 +51,7 @@ class LauncherGamesPanel(ThemeAwareMixin, PanelContentBase):
             logger: Logger instance
             launcher_name: Display name of the launcher (e.g. "Steam Games")
             accent: The launcher's brand color, for the panel header wash
-            games_data: Detected games for this launcher (may be empty)
+            card: The LauncherCard whose folders and games are shown
         """
         super().__init__(page, logger)
 
@@ -61,18 +60,18 @@ class LauncherGamesPanel(ThemeAwareMixin, PanelContentBase):
 
         self._launcher_name = launcher_name
         self._accent = accent
-        self._games_data: list[GameCardData] = games_data or []
+        self._card = card
+        self._root: ft.Column | None = None
 
         self._register_theme_aware()
 
     @property
     def title(self) -> str:
-        count = len(self._games_data)
-        return f"{self._launcher_name} — {count} game{'s' if count != 1 else ''}"
+        return self._launcher_name
 
     @property
     def subtitle(self) -> str | None:
-        return None
+        return "Folders and detected games"
 
     @property
     def accent(self) -> str | None:
@@ -89,34 +88,189 @@ class LauncherGamesPanel(ThemeAwareMixin, PanelContentBase):
         return ft.Icons.SPORTS_ESPORTS
 
     @property
+    def show_footer(self) -> bool:
+        return False
+
+    @property
     def width(self) -> int:
-        return 480
+        return 520
 
     def build(self) -> ft.Control:
-        """Build the games list (or an empty state) for the panel body."""
+        self._root = ft.Column(controls=self._build_sections(), spacing=8)
+        return self._root
+
+    def refresh(self) -> None:
+        """Redraw from the card's current folders and games."""
+        if self._root is None:
+            return
+        self._root.controls = self._build_sections()
+        try:
+            self._root.update()
+        except RuntimeError:
+            pass  # not on the page (yet, or any more)
+
+    async def on_close(self):
+        if self._card._panel is self:
+            self._card._panel = None
+        self._unregister_theme_aware()
+
+    async def apply_theme(self, is_dark: bool, delay_ms: int = 0) -> None:
+        self.refresh()
+
+    # ==================== SECTIONS ====================
+
+    def _build_sections(self) -> list[ft.Control]:
         is_dark = self._registry.is_dark
+        folders = self._card.folders
+        from_steam = [f for f in folders if f.found_by_steam]
+        added = [f for f in folders if not f.found_by_steam]
+        is_steam = self._card.launcher_enum == LauncherPathName.STEAM
 
-        if not self._games_data:
-            return self._build_empty_state(is_dark)
+        sections: list[ft.Control] = []
+        if is_steam:
+            sections.append(self._section_title("Found by Steam", is_dark))
+            sections.extend(self._create_folder_row(f, is_dark) for f in from_steam)
+            if not from_steam:
+                sections.append(self._note("No Steam install found.", is_dark))
+        if added or not is_steam:
+            sections.append(self._section_title("Added by you" if is_steam else "Folders", is_dark))
+            sections.extend(self._create_folder_row(f, is_dark) for f in added)
 
-        game_tiles = [self._create_game_tile(game) for game in self._games_data]
+        actions: list[ft.Control] = [
+            ft.OutlinedButton(
+                "Add folder",
+                icon=ft.Icons.CREATE_NEW_FOLDER,
+                on_click=self._card.on_add_subfolder_callback,
+            )
+        ]
+        if not self._card.is_custom and self._card.launcher_enum != LauncherPathName.XBOX:
+            actions.append(
+                ft.TextButton(
+                    "Detect again" if is_steam else "Auto-detect",
+                    icon=ft.Icons.AUTO_FIX_HIGH,
+                    on_click=self._card._on_auto_detect,
+                )
+            )
+        sections.append(ft.Row(controls=actions, spacing=8, wrap=True))
 
-        if len(self._games_data) > self.VIRTUALIZATION_THRESHOLD:
-            # ListView with item_extent enables virtualization - only visible
-            # items rendered. Bounded height keeps the panel's own outer
-            # scroll area well-behaved (see _LIST_MAX_HEIGHT above).
-            list_control: ft.Control = ft.ListView(
-                controls=game_tiles,
-                spacing=4,
-                item_extent=self.GAME_TILE_HEIGHT,
-                height=min(self._LIST_MAX_HEIGHT, len(game_tiles) * (self.GAME_TILE_HEIGHT + 4)),
+        count = len(self._card.games_data)
+        sections.append(ft.Divider(height=16, color=MD3Colors.get_divider(is_dark)))
+        sections.append(self._section_title(f"Games ({count})", is_dark))
+        sections.append(self._build_games(is_dark))
+        return sections
+
+    def _section_title(self, text: str, is_dark: bool) -> ft.Text:
+        return ft.Text(
+            text,
+            size=13,
+            weight=ft.FontWeight.W_600,
+            color=MD3Colors.get_text_secondary(is_dark),
+        )
+
+    def _note(self, text: str, is_dark: bool) -> ft.Text:
+        return ft.Text(text, size=12, color=MD3Colors.get_text_secondary(is_dark))
+
+    def _create_folder_row(self, folder: LauncherFolder, is_dark: bool) -> ft.Container:
+        """One folder: switch (Steam libraries), path, status, open, remove."""
+        from dlss_updater.ui_flet.components.launcher_card import display_folder_path, open_folder
+
+        status_color = MD3Colors.get_text_secondary(is_dark)
+        if folder.excluded:
+            status = "Off - not scanned or updated"
+        elif not folder.available:
+            status = "Not found - is the drive connected?"
+            status_color = MD3Colors.get_warning(is_dark)
+        else:
+            count = count_games_in_folder(folder, (g.path for g in self._card.games_data))
+            status = f"{count} game{'s' if count != 1 else ''}"
+
+        async def on_toggle(e):
+            await self._card.set_library_enabled(folder.path, bool(e.control.value))
+
+        async def on_open(e):
+            ft.context.disable_auto_update()
+            await open_folder(self._page_ref, folder.path, self.logger, self._registry.is_dark)
+
+        async def on_remove(e):
+            await self._card.remove_folder(folder.path)
+
+        path_text = display_folder_path(folder.path)
+        controls: list[ft.Control] = []
+        if folder.found_by_steam or folder.excluded:
+            controls.append(
+                ft.Semantics(
+                    label=f"Include {path_text}",
+                    content=ft.Switch(
+                        value=not folder.excluded,
+                        tooltip="Include this library",
+                        on_change=on_toggle,
+                    ),
+                )
+            )
+        elif not folder.available:
+            controls.append(
+                ft.Icon(ft.Icons.WARNING_AMBER, size=20, color=MD3Colors.get_warning(is_dark))
             )
         else:
-            # Small lists: direct controls, no virtualization overhead. Sized
-            # naturally to content — the panel's outer content area scrolls.
-            list_control = ft.Column(controls=game_tiles, spacing=4)
+            controls.append(
+                ft.Icon(
+                    ft.Icons.FOLDER_OUTLINED,
+                    size=20,
+                    color=MD3Colors.get_on_surface_variant(is_dark),
+                )
+            )
+        controls.append(
+            ft.Column(
+                controls=[
+                    ft.Text(
+                        path_text,
+                        size=13,
+                        color=MD3Colors.get_text_primary(is_dark),
+                        no_wrap=True,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                        tooltip=folder.path,
+                    ),
+                    ft.Text(status, size=11, color=status_color),
+                ],
+                spacing=2,
+                tight=True,
+                expand=True,
+            )
+        )
+        if folder.available:
+            controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.FOLDER_OPEN, icon_size=18, tooltip="Open folder", on_click=on_open
+                )
+            )
+        if not folder.found_by_steam:
+            controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.CLOSE, icon_size=18, tooltip="Remove folder", on_click=on_remove
+                )
+            )
+        return ft.Container(
+            key=folder.path,
+            content=ft.Row(
+                controls=controls, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER
+            ),
+            bgcolor=MD3Colors.get_surface_variant(is_dark),
+            border_radius=8,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+        )
 
-        return list_control
+    def _build_games(self, is_dark: bool) -> ft.Control:
+        """The games list, or an empty state."""
+        games = self._card.games_data
+        if not games:
+            return self._build_empty_state(is_dark)
+
+        game_tiles: list[ft.Control] = [self._create_game_tile(game) for game in games]
+        if len(games) > self.VIRTUALIZATION_THRESHOLD:
+            return ft.ListView(controls=game_tiles, spacing=4, height=self._LIST_HEIGHT)
+        # Small lists: direct controls, no virtualization overhead. Sized
+        # naturally to content — the panel's outer content area scrolls.
+        return ft.Column(controls=game_tiles, spacing=4)
 
     def _build_empty_state(self, is_dark: bool) -> ft.Control:
         """
@@ -283,9 +437,6 @@ class LauncherGamesPanel(ThemeAwareMixin, PanelContentBase):
 
     async def on_save(self) -> bool:
         """
-        Read-only panel — Save just closes it (mirrors ReleaseNotesPanel).
-
-        Returns:
-            True (always succeeds since there's nothing to persist)
+        Never called: the panel has no footer, and changes apply immediately.
         """
         return True

@@ -20,12 +20,6 @@ import threading
 import msgspec
 from enum import StrEnum
 
-# =============================================================================
-# Constants
-# =============================================================================
-
-# Maximum number of paths (sub-folders) allowed per launcher
-MAX_PATHS_PER_LAUNCHER = 5
 from datetime import datetime
 
 

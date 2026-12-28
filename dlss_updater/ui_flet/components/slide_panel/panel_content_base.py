@@ -6,6 +6,7 @@ Provides standardized interface for implementing reusable panel content
 import logging
 from abc import ABC, abstractmethod
 import flet as ft
+from dlss_updater.ui_flet.components.dialogs import close_dialog
 
 
 class PanelContentBase(ABC):
@@ -97,6 +98,16 @@ class PanelContentBase(ABC):
             An ft.Icons name, or None for no watermark.
         """
         return ft.Icons.TUNE
+
+    @property
+    def show_footer(self) -> bool:
+        """
+        Whether the panel gets the Cancel/Save footer.
+
+        Override to return False when there is nothing to save: read-only
+        panels, or panels whose actions apply immediately.
+        """
+        return True
 
     @property
     @abstractmethod
@@ -255,7 +266,7 @@ class PanelContentBase(ABC):
             actions=[
                 ft.FilledButton(
                     "OK",
-                    on_click=lambda e: self._page_ref.pop_dialog()
+                    on_click=lambda e: close_dialog(self._page_ref)
                 ),
             ],
         )

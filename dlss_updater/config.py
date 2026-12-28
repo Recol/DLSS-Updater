@@ -10,7 +10,6 @@ import msgspec.toml
 
 from .logger import setup_logger
 from .models import (
-    MAX_PATHS_PER_LAUNCHER,
     AppUpdatesConfig,
     DiscordBannerConfig,
     ImageCacheConfig,
@@ -290,6 +289,12 @@ class AppConfig(msgspec.Struct):
     manager.
     """
     launcher_paths: dict[str, str] = msgspec.field(default_factory=_default_launcher_paths)
+    # Steam libraries the user switched off (library roots, e.g. "D:\\SteamLibrary").
+    # The libraries themselves come live from Steam - see launcher_folders.py.
+    excluded_steam_libraries: list[str] = msgspec.field(default_factory=list)
+    # Folders the user added and later removed, per launcher. Their games stay in
+    # the database (for backups) but are hidden - see launcher_folders.py.
+    removed_folders: dict[str, list[str]] = msgspec.field(default_factory=dict)
     update_preferences: UpdatePreferencesConfig = msgspec.field(default_factory=_default_update_preferences)
     ui_preferences: UIPreferencesConfig = msgspec.field(default_factory=UIPreferencesConfig)
     discord_banner: DiscordBannerConfig = msgspec.field(default_factory=DiscordBannerConfig)
@@ -698,7 +703,7 @@ class ConfigManager:
         self.logger.debug(f"Reset path for {path_to_reset}.")
 
     # -------------------------------------------------------------------------
-    # Multi-Path Methods (Sub-Folder Support)
+    # Multi-Path Methods (multiple folders per launcher)
     # -------------------------------------------------------------------------
 
     def get_launcher_paths(self, launcher: LauncherPathName) -> list[str]:
@@ -736,14 +741,14 @@ class ConfigManager:
         """
         Set all paths for a launcher (multi-path support).
 
-        Stores as JSON array format. Enforces MAX_PATHS_PER_LAUNCHER limit.
+        Stores as JSON array format.
 
         Args:
             launcher: The launcher to set paths for
             paths: List of paths to set
         """
-        # Expand ~ and environment variables, filter empty paths, enforce limit (Issue #228)
-        filtered_paths = [normalize_user_path(p) for p in paths if p][:MAX_PATHS_PER_LAUNCHER]
+        # Expand ~ and environment variables, filter empty paths (Issue #228)
+        filtered_paths = [normalize_user_path(p) for p in paths if p]
 
         # Encode as JSON array
         json_value = msgspec.json.encode(filtered_paths).decode()
@@ -761,7 +766,7 @@ class ConfigManager:
             new_path: The path to add
 
         Returns:
-            True if path was added, False if at limit or duplicate
+            True if path was added, False if it was empty or a duplicate
         """
         if not new_path:
             return False
@@ -770,11 +775,6 @@ class ConfigManager:
         new_path = normalize_user_path(new_path)
 
         paths = self.get_launcher_paths(launcher)
-
-        # Check limit
-        if len(paths) >= MAX_PATHS_PER_LAUNCHER:
-            self.logger.warning(f"Cannot add path to {launcher}: limit of {MAX_PATHS_PER_LAUNCHER} reached")
-            return False
 
         # Check for duplicate (case-insensitive on Windows)
         normalized_new = str(Path(new_path).resolve()).lower()
@@ -817,6 +817,29 @@ class ConfigManager:
             self.logger.info(f"Removed path from {launcher}: {path_to_remove}")
 
         return removed
+
+    def get_excluded_steam_libraries(self) -> list[str]:
+        """Steam libraries the user switched off (library root paths)."""
+        with _config_lock:
+            return list(self._config.excluded_steam_libraries)
+
+    def set_excluded_steam_libraries(self, paths: list[str]) -> None:
+        with _config_lock:
+            self._config.excluded_steam_libraries = list(paths)
+            self._save_unlocked()
+
+    def get_removed_folders(self, launcher: LauncherPathName) -> list[str]:
+        """Folders the user added to ``launcher`` and later removed."""
+        with _config_lock:
+            return list(self._config.removed_folders.get(str(launcher), []))
+
+    def set_removed_folders(self, launcher: LauncherPathName, paths: list[str]) -> None:
+        with _config_lock:
+            if paths:
+                self._config.removed_folders[str(launcher)] = list(paths)
+            else:
+                self._config.removed_folders.pop(str(launcher), None)
+            self._save_unlocked()
 
     # =========================================================================
     # Update preferences

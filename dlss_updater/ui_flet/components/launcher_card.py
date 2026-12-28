@@ -7,14 +7,15 @@ for the shared banner/pill/wash primitives this design reuses.
 Hero design (Option B — "banner card"): the card is a Column of
 [fixed-height banner Stack, fixed-height footer]. The banner carries a
 strong brand-color wash + a large circular brand-glyph badge + the
-launcher's name/status; the footer holds path chips (horizontally
-scrollable), the compact "Add Sub-Folder" button, and the kebab menu.
-Tapping the banner opens LauncherGamesPanel (or the browse dialog when
-unconfigured) — see game_card.py's banner+footer anatomy for the idiom
-this mirrors.
+launcher's name and folder summary; the footer holds the "Manage folders"
+button, the compact "Add Folder" button, and the kebab menu. Tapping the
+banner or "Manage folders" opens LauncherGamesPanel, which lists every folder
+and game (or the browse dialog when there are no folders yet) — see
+game_card.py's banner+footer anatomy for the idiom this mirrors.
 """
 
 import logging
+import os
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -25,8 +26,17 @@ import flet as ft
 from dlss_updater.concurrency_limiters import thread_io
 from dlss_updater.config import LauncherPathName, config_manager
 from dlss_updater.platform_utils import IS_WINDOWS, IS_LINUX
-from dlss_updater.models import GameCardData, MAX_PATHS_PER_LAUNCHER
-from dlss_updater.ui_flet.theme.colors import MD3Colors, LauncherColors
+from dlss_updater.launcher_folders import (
+    LAUNCHER_DB_NAMES,
+    LauncherFolder,
+    get_launcher_folders,
+    hidden_game_filter,
+    remove_launcher_folders,
+    set_steam_library_excluded,
+    steam_library_root,
+)
+from dlss_updater.models import GameCardData
+from dlss_updater.ui_flet.theme.colors import Animations, MD3Colors, LauncherColors
 from dlss_updater.ui_flet.theme.theme_aware import ThemeAwareMixin, get_theme_registry
 from dlss_updater.ui_flet.components.hero_surface import (
     build_brand_wash,
@@ -70,10 +80,8 @@ _CUSTOM_ACCENT: tuple[str, str] = ("#7C8A99", "#8895A3")
 
 # ==================== FOOTER GEOMETRY ====================
 # Fixed footer height, matching game_card.py's 52px footer idiom (there:
-# FOOTER_CONTENT_HEIGHT=36 + FOOTER_V_PADDING=8*2=52). Launcher chips carry
-# more visual weight (text + remove-X) than game_card's icon buttons, so the
-# content band is a touch taller; the footer NEVER grows regardless of chip
-# count — see the horizontally-scrollable chip strip in _build_footer().
+# FOOTER_CONTENT_HEIGHT=36 + FOOTER_V_PADDING=8*2=52), a touch taller. It never
+# grows with the number of folders: those are listed in LauncherGamesPanel.
 FOOTER_CONTENT_HEIGHT = 40
 FOOTER_V_PADDING = 8
 FOOTER_HEIGHT = FOOTER_CONTENT_HEIGHT + FOOTER_V_PADDING * 2  # 56px
@@ -140,6 +148,55 @@ def _resolve_brand_icon_path(launcher_key: str, display_name: str) -> str | None
     return str(path) if path.exists() else None
 
 
+def summarize_folders(folders: list[LauncherFolder]) -> str:
+    """One-line folder summary, e.g. "7 libraries · 1 off · 1 unavailable"."""
+    if not folders:
+        return "No folders set up"
+
+    def counted(n: int, one: str, many: str) -> str:
+        return f"{n} {one if n == 1 else many}"
+
+    active = [f for f in folders if not f.excluded]
+    libraries = sum(1 for f in active if f.found_by_steam)
+    added = len(active) - libraries
+    off = len(folders) - len(active)
+    unavailable = sum(1 for f in active if not f.available)
+
+    parts = []
+    if libraries:
+        parts.append(counted(libraries, "library", "libraries"))
+    if added:
+        parts.append(counted(added, "folder", "folders"))
+    if off:
+        parts.append(f"{off} off")
+    if unavailable:
+        parts.append(f"{unavailable} unavailable")
+    return " · ".join(parts)
+
+
+def display_folder_path(path: str) -> str:
+    """Path without the ``steamapps/common`` tail every Steam folder shares."""
+    return str(steam_library_root(path))
+
+
+async def open_folder(page: ft.Page, path: str, logger: logging.Logger, is_dark: bool) -> None:
+    """Open ``path`` in the system file manager (non-blocking)."""
+    try:
+        if IS_WINDOWS:
+            await anyio.to_thread.run_sync(os.startfile, path, limiter=thread_io)
+        elif IS_LINUX:
+            # xdg-open exits as soon as it has handed the path over
+            await anyio.run_process(
+                ['xdg-open', path],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except Exception as ex:
+        logger.error(f"Failed to open path in file manager: {ex}")
+        show_snackbar(page, f"Could not open: {path}", tone="error", is_dark=is_dark)
+
+
 class LauncherCard(ThemeAwareMixin, ft.Container):
     """
     Banner-card grid tile for launcher configuration.
@@ -148,7 +205,7 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
     — a Column of [banner, footer]. The banner (`self._banner`) carries the
     brand wash + large circular badge + identity text and is itself the tap
     target that opens the detected-games slide panel (LauncherGamesPanel).
-    The footer (`self._footer`) holds path chips, Add Sub-Folder, and the
+    The footer (`self._footer`) holds Manage folders, Add Folder, and the
     kebab menu.
 
     Performance: Uses is_isolated=True to prevent parent update() from including
@@ -170,6 +227,7 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
         page: ft.Page,
         logger: logging.Logger,
         on_path_removed: Callable | None = None,
+        on_library_toggled: Callable | None = None,
     ):
         # Store instance variables
         self.name_str = name
@@ -187,15 +245,25 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
         self._page_ref = page
         self.logger = logger
         self.on_path_removed_callback = on_path_removed
+        self.on_library_toggled_callback = on_library_toggled
 
         # Track whether control has been added to the page
         self._attached = False
 
-        # State - multi-path support
-        self.current_paths: list[str] = []  # List of configured paths
+        # Folder state, loaded by refresh_folders(). current_paths is the
+        # subset that is switched on.
+        self.folders: list[LauncherFolder] = []
+        self.current_paths: list[str] = []
+        self._is_hidden: Callable[[str, str], bool] | None = None
+
+        # all_games is everything the last scan found; games_data leaves out
+        # games in switched-off libraries and removed folders.
+        self.all_games: list[GameCardData] = []
+        self.games_data: list[GameCardData] = []
         self.games_count: int = 0
-        self.games_data: list[GameCardData] = []  # Detected games, handed to
-        # LauncherGamesPanel when the banner is tapped (see _open_games_panel).
+
+        # The open LauncherGamesPanel, kept in step with this card.
+        self._panel = None
 
         # Get theme registry and state
         self._registry = get_theme_registry()
@@ -207,7 +275,7 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
         self.brand_color = self._resolve_accent(is_dark)
 
         # Game-count pill ref (populated/toggled by _update_header_pill();
-        # None both before the first set_paths()/set_games() call and
+        # None both before the first refresh_folders()/set_games() call and
         # whenever unconfigured).
         self.game_count_pill: ft.Container | None = None
 
@@ -217,9 +285,9 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
 
         # Semantics wraps the banner at placement only — self._banner itself
         # stays the plain Container that _apply_configured_state() and
-        # _update_paths_display() mutate (.gradient/.tooltip/.bgcolor/
+        # _update_folder_display() mutate (.gradient/.tooltip/.bgcolor/
         # .content.controls[0].content). The label is kept in sync with the
-        # tooltip wherever the latter changes (see _update_paths_display()).
+        # tooltip wherever the latter changes (see _update_folder_display()).
         self._banner_semantics = ft.Semantics(
             content=self._banner,
             label=self._banner.tooltip,
@@ -234,7 +302,7 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
 
         # Right-click context menu wrapping the whole card body (banner +
         # footer). secondary_items = right mouse button; footer children
-        # (path chips' remove buttons, Add Sub-Folder, the kebab menu) keep
+        # (Manage folders, Add Folder, the kebab menu) keep
         # their own on_click behaviour — same idiom as game_card.py's
         # ContextMenu wrap. Unlike game_card.py, no expand=True here:
         # LauncherCard sits in a ResponsiveRow and is sized intrinsically by
@@ -255,6 +323,8 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
             bgcolor=MD3Colors.get_surface(is_dark),
             animate_opacity=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
+            animate_scale=Animations.SCALE,
+            on_hover=self._on_hover,
         )
 
         # Dim the shell if unconfigured (current_paths is empty at this point)
@@ -267,6 +337,11 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
 
         # Register for theme updates
         self._register_theme_aware()
+
+    def _on_hover(self, e):
+        """Lift slightly under the pointer, like the hub's cards."""
+        self.scale = 1.01 if e.data else 1.0
+        self.update()
 
     def did_mount(self):
         """Called when control is added to the page."""
@@ -301,9 +376,8 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
     def _apply_configured_state(self, is_dark: bool) -> None:
         """
         Dim the whole shell when no path is configured; restore full strength
-        once one is. Hooked from set_paths() — the single call site main_view
-        already uses for every path add/remove/reset/auto-detect, so runtime
-        (re)configuration is covered without extra plumbing.
+        once one is. Called from refresh_folders(), which every folder change
+        goes through.
         """
         configured = bool(self.current_paths)
         self._banner.gradient = build_brand_wash(
@@ -398,16 +472,16 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
             size=14,
         )
         self.path_text = ft.Text(
-            "No paths configured",
+            "No folders set up",
             size=12,
             color=MD3Colors.get_on_surface_variant(is_dark),
             max_lines=1,
             overflow=ft.TextOverflow.ELLIPSIS,
+            expand=True,  # ellipsize beside the badge, never run under it
         )
         status_row = ft.Row(
             controls=[self.status_icon, self.path_text],
             spacing=4,
-            tight=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
         identity_col = ft.Column(
@@ -438,23 +512,23 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
             ink=True,
             on_click=self._on_banner_clicked,
-            tooltip="View detected games" if self.current_paths else "Add a game folder",
+            tooltip="View folders and games" if self.folders else "Add a game folder",
         )
 
     async def _on_banner_clicked(self, e):
         """
-        Banner tap: unconfigured launchers open the same browse flow as the
+        Banner / Manage folders tap: launchers with no folders open the same browse flow as the
         old empty-state "add folder" zone (no dead-feeling click); configured
         launchers open LauncherGamesPanel (empty-state message inside the
         panel itself when paths are set but no games have been detected yet).
         """
-        if not self.current_paths:
+        if not self.folders:
             await self.on_add_subfolder_callback(e)
             return
         await self._open_games_panel()
 
     async def _open_games_panel(self):
-        """Open the slide panel showing this launcher's detected games."""
+        """Open the slide panel listing this launcher's folders and games."""
         from dlss_updater.ui_flet.panels.launcher_games_panel import LauncherGamesPanel
 
         panel = LauncherGamesPanel(
@@ -462,8 +536,9 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
             logger=self.logger,
             launcher_name=self.name_str,
             accent=self.brand_color,
-            games_data=self.games_data,
+            card=self,
         )
+        self._panel = panel
         panel_manager = PanelManager.get_instance(self._page_ref, self.logger)
         await panel_manager.show_content(panel)
 
@@ -506,45 +581,53 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
         menu needs its own independently-built items, not a shared list.
         """
         open_folder_text = "Open in Explorer" if IS_WINDOWS else "Open in File Manager"
+        clear_text = (
+            "Remove Added Folders" if self.launcher_enum == LauncherPathName.STEAM else "Clear All"
+        )
         return [
             ft.PopupMenuItem(content="Copy Path(s)", icon=ft.Icons.CONTENT_COPY, on_click=self._on_copy_paths),
             ft.PopupMenuItem(content=open_folder_text, icon=ft.Icons.FOLDER_OPEN, on_click=self._on_open_explorer),
             ft.PopupMenuItem(content="Auto-Detect", icon=ft.Icons.AUTO_FIX_HIGH, on_click=self._on_auto_detect),
             ft.PopupMenuItem(),  # Divider
-            ft.PopupMenuItem(content="Clear All", icon=ft.Icons.DELETE_OUTLINE, on_click=self.on_reset_callback),
+            ft.PopupMenuItem(content=clear_text, icon=ft.Icons.DELETE_OUTLINE, on_click=self.on_reset_callback),
         ]
 
     def _build_footer(self, is_dark: bool) -> ft.Container:
         """
-        Build the fixed-height footer: horizontally-scrollable path chips
-        (never grows the footer regardless of chip count) + compact Add
-        Sub-Folder + kebab menu. Mirrors game_card.py's fixed-footer idiom
-        (wrap=False row, fixed-height wrappers).
+        Build the fixed-height footer: Manage folders + compact Add Folder +
+        kebab menu. Mirrors game_card.py's fixed-footer idiom.
         """
-        # Path chips row — scroll=AUTO instead of wrap=True (the old
-        # ExpansionTile subtitle behavior) so an arbitrary number of chips
-        # never grows the footer's fixed height; it scrolls sideways instead.
-        self.paths_row = ft.Row(
-            controls=[],
-            spacing=6,
-            wrap=False,
-            scroll=ft.ScrollMode.AUTO,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        self.manage_icon = ft.Icon(
+            ft.Icons.FOLDER_OUTLINED, size=18, color=MD3Colors.get_on_surface_variant(is_dark)
         )
-        chips_area = ft.Container(
-            content=self.paths_row,
+        self.manage_text = ft.Text(
+            "Add a game folder",
+            size=12,
+            color=MD3Colors.get_on_surface(is_dark),
+            no_wrap=True,
+            overflow=ft.TextOverflow.ELLIPSIS,
+            expand=True,
+        )
+        self.manage_btn = ft.Container(
+            content=ft.Row(
+                controls=[self.manage_icon, self.manage_text],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
             expand=True,
             height=FOOTER_CONTENT_HEIGHT,
-            alignment=ft.Alignment.CENTER_LEFT,
+            padding=ft.Padding.symmetric(horizontal=8),
+            border_radius=8,
+            ink=True,
+            on_click=self._on_banner_clicked,
         )
 
-        # Compact icon-only Add Sub-Folder (tooltip carries the label — the
-        # footer has no room for a labelled TextButton alongside chips+kebab).
+        # Compact icon-only Add Folder (tooltip carries the label).
         self.add_subfolder_btn = ft.IconButton(
             icon=ft.Icons.CREATE_NEW_FOLDER,
             icon_size=18,
             icon_color=MD3Colors.PRIMARY,
-            tooltip="Add Sub-Folder",
+            tooltip="Add Folder",
             on_click=self.on_add_subfolder_callback,
             style=ft.ButtonStyle(padding=ft.Padding.all(6)),
             width=32,
@@ -568,7 +651,7 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
         )
 
         footer_row = ft.Row(
-            controls=[chips_area, self.add_subfolder_btn, self.config_menu],
+            controls=[self.manage_btn, self.add_subfolder_btn, self.config_menu],
             spacing=2,
             wrap=False,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -581,169 +664,102 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
             border=ft.Border.only(top=ft.BorderSide(1, MD3Colors.get_divider(is_dark))),
         )
 
-    def _create_path_chip(self, path: str, is_dark: bool) -> ft.Container:
+    async def refresh_folders(self) -> None:
+        """Reload this launcher's folders and redraw the card (and its open panel).
+
+        Every folder change goes through here: the list is rebuilt from the
+        config, and for Steam from Steam's own library list.
         """
-        Create a removable chip for a path.
+        def _load():
+            return get_launcher_folders(self.launcher_enum), hidden_game_filter()
 
-        Args:
-            path: The path to display
-            is_dark: Whether dark theme is active
+        self.folders, self._is_hidden = await anyio.to_thread.run_sync(_load, limiter=thread_io)
+        self.current_paths = [f.path for f in self.folders if not f.excluded]
+        self._apply_games_filter()
 
-        Returns:
-            Container with path chip and remove button
-        """
-        # Truncate long paths for display
-        display_path = path
-        if len(path) > 35:
-            display_path = f"{path[:12]}...{path[-18:]}"
-
-        # Create handler that properly schedules the async coroutine
-        def on_remove_click(e, p=path):
-            self._page_ref.run_task(self._on_remove_path, p)
-
-        return ft.Container(
-            content=ft.Row(
-                controls=[
-                    ft.Text(
-                        display_path,
-                        size=11,
-                        color=MD3Colors.get_on_surface(is_dark),
-                        tooltip=path,  # Show full path on hover
-                    ),
-                    ft.IconButton(
-                        icon=ft.Icons.CLOSE,
-                        icon_size=14,
-                        icon_color=MD3Colors.get_on_surface_variant(is_dark),
-                        on_click=on_remove_click,
-                        tooltip="Remove path",
-                        style=ft.ButtonStyle(
-                            padding=ft.Padding.all(2),
-                        ),
-                        width=20,
-                        height=20,
-                    ),
-                ],
-                spacing=2,
-                tight=True,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            bgcolor=MD3Colors.get_surface_variant(is_dark),
-            border_radius=16,
-            padding=ft.Padding.only(left=10, right=4, top=4, bottom=4),
-        )
-
-    async def _on_remove_path(self, path: str):
-        """
-        Handle removing a path from this launcher.
-
-        Args:
-            path: The path to remove
-        """
-        self.logger.info(f"Removing path from {self.name_str}: {path}")
-
-        # Remove from config
-        config_manager.remove_launcher_path(self.launcher_enum, path)
-
-        # Update local state
-        if path in self.current_paths:
-            self.current_paths.remove(path)
-
-        # Update UI. Configured-state first: _update_paths_display() ends with
-        # the card's single self.update(), which flushes both.
         self._apply_configured_state(self._registry.is_dark)
-        await self._update_paths_display()
+        self._update_folder_display()  # ends with the card's single update()
+        self._refresh_panel()
 
-        # Notify parent to show rescan prompt (with undo context)
+    def _refresh_panel(self) -> None:
+        if self._panel is not None:
+            self._panel.refresh()
+
+    async def remove_folder(self, path: str) -> None:
+        """Remove a user-added folder."""
+        self.logger.info(f"Removing path from {self.name_str}: {path}")
+        await anyio.to_thread.run_sync(
+            remove_launcher_folders, self.launcher_enum, [path], limiter=thread_io
+        )
+        await self.refresh_folders()
+
+        # Parent refreshes the other views and offers Undo
         if self.on_path_removed_callback:
             await self.on_path_removed_callback(self.name_str, self.launcher_enum, path)
 
-    async def _update_paths_display(self):
-        """Update the path chips + status line + banner tooltip."""
+    async def set_library_enabled(self, path: str, enabled: bool) -> None:
+        """Switch a Steam library on or off."""
+        self.logger.info(f"Steam library {path} switched {'on' if enabled else 'off'}")
+        await anyio.to_thread.run_sync(
+            set_steam_library_excluded, path, not enabled, limiter=thread_io
+        )
+        await self.refresh_folders()
+        if self.on_library_toggled_callback:
+            await self.on_library_toggled_callback(path, enabled)
+
+    def _update_folder_display(self) -> None:
+        """Refresh the folder summary, footer label and banner tooltip."""
         is_dark = self._registry.is_dark
 
-        # Create path chips (footer strip — no add button mixed in anymore,
-        # it's a fixed sibling in footer_row; see _build_footer()).
-        path_chips = [self._create_path_chip(p, is_dark) for p in self.current_paths]
-
-        # Enable/disable add button based on path limit
-        at_limit = len(self.current_paths) >= MAX_PATHS_PER_LAUNCHER
-        self.add_subfolder_btn.disabled = at_limit
-        self.add_subfolder_btn.tooltip = (
-            f"Maximum {MAX_PATHS_PER_LAUNCHER} paths reached" if at_limit else "Add Sub-Folder"
-        )
-
-        self.paths_row.controls = path_chips
-
-        # Update path status text + combined status/validity icon (folds the
-        # old separate status_icon + path_health_icon into one — see
-        # _build_banner()).
-        path_count = len(self.current_paths)
-        if path_count == 0:
-            self.path_text.value = "No paths configured"
-            self.path_text.color = MD3Colors.get_on_surface_variant(is_dark)
+        self.path_text.value = summarize_folders(self.folders)
+        self.path_text.tooltip = self.path_text.value
+        missing = [f.path for f in self.folders if not f.available and not f.excluded]
+        if not self.folders:
             # NOTE: the field is `icon`, NOT `name` — ft.Icon has no `name`
-            # field, so the previous `.name =` writes were silently dropped
-            # (dataclass controls accept arbitrary attribute writes; see
-            # CLAUDE.md) and the glyph never left INFO_OUTLINE.
+            # field, so a `.name =` write is silently dropped (see CLAUDE.md).
             self.status_icon.icon = ft.Icons.INFO_OUTLINE
             self.status_icon.color = ft.Colors.GREY
             self.status_icon.tooltip = None
+            self.path_text.color = MD3Colors.get_on_surface_variant(is_dark)
         else:
-            all_valid = await self._validate_paths_async()
-            self.path_text.value = f"{path_count} path{'s' if path_count != 1 else ''} configured"
             self.path_text.color = MD3Colors.get_on_surface(is_dark)
-            if all_valid:
-                self.status_icon.icon = ft.Icons.CHECK_CIRCLE
-                self.status_icon.color = MD3Colors.get_success(is_dark)
-                self.status_icon.tooltip = "All paths valid"
-            else:
+            if missing:
                 self.status_icon.icon = ft.Icons.WARNING_AMBER
                 self.status_icon.color = MD3Colors.get_warning(is_dark)
-                self.status_icon.tooltip = "Some paths inaccessible"
+                self.status_icon.tooltip = "Not found:\n" + "\n".join(missing)
+            else:
+                self.status_icon.icon = ft.Icons.CHECK_CIRCLE
+                self.status_icon.color = MD3Colors.get_success(is_dark)
+                self.status_icon.tooltip = "All folders found"
 
-        # Refresh the header pill and banner tooltip to match the (possibly
-        # changed) path count
+        if not self.folders:
+            self.manage_text.value = "Add a game folder"
+            self.manage_btn.tooltip = None
+        elif len(self.folders) == 1:
+            self.manage_text.value = display_folder_path(self.folders[0].path)
+            self.manage_btn.tooltip = self.folders[0].path
+        else:
+            self.manage_text.value = "Manage folders"
+            self.manage_btn.tooltip = "\n".join(f.path for f in self.folders)
+        self.manage_text.color = MD3Colors.get_on_surface(is_dark)
+        self.manage_icon.color = MD3Colors.get_on_surface_variant(is_dark)
+
+        # Refresh the header pill and banner tooltip to match
         self._update_header_pill()
-        self._banner.tooltip = "View detected games" if self.current_paths else "Add a game folder"
+        self._banner.tooltip = "View folders and games" if self.folders else "Add a game folder"
         self._banner_semantics.label = self._banner.tooltip
 
         if self._attached:
             self.update()
 
-    async def set_paths(self, paths: list[str]):
-        """
-        Update the launcher paths (multi-path support).
-
-        Args:
-            paths: List of paths configured for this launcher
-        """
-        self.current_paths = paths if paths else []
-
-        # Get theme state
-        is_dark = self._registry.is_dark
-
-        # Dim/restore the hero shell for the (possibly new) configured state.
-        # Done before _update_paths_display(), whose trailing self.update()
-        # flushes both in one pass.
-        self._apply_configured_state(is_dark)
-
-        # Update paths display (also refreshes the header pill + tooltip)
-        await self._update_paths_display()
-
-    # Keep set_path for backward compatibility
-    async def set_path(self, path: str):
-        """
-        Update the launcher path (legacy single-path method).
-
-        For backward compatibility. Converts single path to list.
-
-        Args:
-            path: The path to set
-        """
-        if path:
-            await self.set_paths([path])
-        else:
-            await self.set_paths([])
+    def _apply_games_filter(self) -> None:
+        is_hidden = self._is_hidden
+        launcher = LAUNCHER_DB_NAMES.get(self.launcher_enum, "")
+        self.games_data = (
+            self.all_games if is_hidden is None
+            else [g for g in self.all_games if not is_hidden(launcher, g.path)]
+        )
+        self.games_count = len(self.games_data)
 
     async def set_games(self, games_data: list[GameCardData]):
         """
@@ -760,28 +776,18 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
             games_data: List of GameCardData (name, path, dlls) — see
                 main_view._populate_launcher_cards() for how this is built.
         """
-        self.games_data = games_data or []
-        self.games_count = len(self.games_data)
+        self.all_games = games_data or []
+        self._apply_games_filter()
 
         self._update_header_pill()
 
         if self._attached:
             self.update()
-
-    def _validate_paths_sync(self) -> bool:
-        """Check if all paths exist (sync version for filesystem I/O)"""
-        if not self.current_paths:
-            return True
-        return all(Path(p).exists() for p in self.current_paths)
-
-    async def _validate_paths_async(self) -> bool:
-        """Check if all paths exist (async version - offloads blocking I/O to thread pool)"""
-        if not self.current_paths:
-            return True
-        return await anyio.to_thread.run_sync(self._validate_paths_sync, limiter=thread_io)
+        self._refresh_panel()
 
     async def _on_copy_paths(self, e):
         """Copy all configured paths to clipboard"""
+        ft.context.disable_auto_update()
         if self.current_paths:
             paths_text = "\n".join(self.current_paths)
             try:
@@ -799,77 +805,44 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
                 )
 
     async def _on_open_explorer(self, e):
-        """Open first path in file manager (cross-platform, non-blocking)"""
-        if self.current_paths:
-            path = self.current_paths[0]
-            try:
-                if IS_WINDOWS:
-                    import os
-                    # Wrap blocking os.startfile in thread pool
-                    await anyio.to_thread.run_sync(os.startfile, path, limiter=thread_io)
-                elif IS_LINUX:
-                    # Non-blocking subprocess; xdg-open exits as soon as it has
-                    # handed the path to the file manager
-                    await anyio.run_process(
-                        ['xdg-open', path],
-                        check=False,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-            except Exception as ex:
-                self.logger.error(f"Failed to open path in file manager: {ex}")
-                show_snackbar(
-                    self._page_ref, f"Could not open: {path}",
-                    tone="error", is_dark=self._registry.is_dark,
-                )
+        """Open the launcher's folder, or the folder list when there are several."""
+        if len(self.current_paths) > 1:
+            await self._open_games_panel()
+        elif self.current_paths:
+            await open_folder(
+                self._page_ref, self.current_paths[0], self.logger, self._registry.is_dark
+            )
 
     async def _on_auto_detect(self, e):
-        """Attempt to auto-detect launcher path (offloads blocking scan to thread pool)"""
-        from dlss_updater.scanner import auto_detect_launcher_path, auto_detect_steam_library_paths
-
-        # Card changes below are flushed by _update_paths_display()'s own
-        # self.update(); the snackbar goes through page.show_dialog().
-        # (page.snack_bar does not exist in Flet 1.0 — writes to it were dead.)
-        tone = "info"
+        """Look for this launcher's install folder (Steam: re-read its library list)."""
+        ft.context.disable_auto_update()
+        # Card changes are flushed by refresh_folders(); the snackbar goes
+        # through page.show_dialog().
         if self.launcher_enum == LauncherPathName.STEAM:
-            # Steam: detect all library folders via libraryfolders.vdf
-            detected_paths = await anyio.to_thread.run_sync(
-                auto_detect_steam_library_paths, limiter=thread_io
-            )
-            if detected_paths:
-                added_count = 0
-                for path in detected_paths:
-                    if config_manager.add_launcher_path(self.launcher_enum, path):
-                        self.current_paths.append(path)
-                        added_count += 1
-                if added_count > 0:
-                    self._apply_configured_state(self._registry.is_dark)
-                    await self._update_paths_display()
-                    msg = f"Detected {added_count} Steam library path(s)"
-                    tone = "success"
-                else:
-                    msg = "All detected paths already configured"
+            await self.refresh_folders()
+            found = sum(1 for f in self.folders if f.found_by_steam)
+            if found:
+                msg = f"Found {found} Steam {'library' if found == 1 else 'libraries'}"
+                tone = "success"
             else:
-                msg = "Could not auto-detect Steam paths"
+                msg = "Could not find a Steam install"
                 tone = "error"
         else:
-            # Other launchers: single registry-based detection
+            from dlss_updater.scanner import auto_detect_launcher_path
+
+            tone = "info"
             detected = await anyio.to_thread.run_sync(
                 auto_detect_launcher_path, self.launcher_enum, limiter=thread_io
             )
-            if detected:
-                added = config_manager.add_launcher_path(self.launcher_enum, detected)
-                if added:
-                    self.current_paths.append(detected)
-                    self._apply_configured_state(self._registry.is_dark)
-                    await self._update_paths_display()
-                    msg = f"Detected: {detected}"
-                    tone = "success"
-                else:
-                    msg = "Path already configured or at limit"
-            else:
+            if not detected:
                 msg = "Could not auto-detect path"
                 tone = "error"
+            elif config_manager.add_launcher_path(self.launcher_enum, detected):
+                await self.refresh_folders()
+                msg = f"Detected: {detected}"
+                tone = "success"
+            else:
+                msg = "Path already configured"
         show_snackbar(self._page_ref, msg, tone=tone, is_dark=self._registry.is_dark)
 
     async def apply_theme(self, is_dark: bool, delay_ms: int = 0) -> None:
@@ -902,9 +875,8 @@ class LauncherCard(ThemeAwareMixin, ft.Container):
             if hasattr(self, 'config_menu'):
                 self.config_menu.icon_color = MD3Colors.get_on_surface_variant(is_dark)
 
-            # Update path chips + status icon/text by rebuilding the display
-            # (also refreshes the header pill). Its trailing self.update()
-            # flushes every change above too — no second update needed.
-            await self._update_paths_display()
+            # Recolour the folder summary and footer. The trailing
+            # self.update() flushes every change above too.
+            self._update_folder_display()
         except Exception:
             pass  # Silent fail - component may have been garbage collected

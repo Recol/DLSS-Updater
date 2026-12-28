@@ -1,5 +1,6 @@
 import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from .config import LauncherPathName, config_manager, Concurrency
@@ -181,96 +182,19 @@ _SKIP_DIRECTORIES: frozenset = frozenset({
 })
 
 
-def get_steam_install_path():
-    """
-    Get Steam install path, auto-detecting from registry (Windows) or
-    common paths (Linux) if not configured.
-    """
-    try:
-        # Check for configured paths first (works on both platforms)
-        existing_paths = config_manager.get_launcher_paths(LauncherPathName.STEAM)
-        if existing_paths:
-            # Return first path (main Steam installation)
-            path = existing_paths[0]
-            # Remove steamapps/common if it exists (handle both path separators)
-            path = path.replace("\\steamapps\\common", "").replace("/steamapps/common", "")
-            logger.debug(f"Using configured Steam path: {path}")
-            return path
+def get_steam_install_path() -> str | None:
+    """The main Steam install folder, or None if Steam can't be found."""
+    from .launcher_folders import steam_install_roots
 
-        if IS_WINDOWS:
-            # Windows: Use registry detection
-            import winreg
-
-            key = winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"
-            )
-            value, _ = winreg.QueryValueEx(key, "InstallPath")
-            config_manager.add_launcher_path(LauncherPathName.STEAM, str(value))
-            return value
-
-        elif IS_LINUX:
-            # Linux: Check common Steam installation paths
-            from dlss_updater.linux_paths import get_linux_steam_path_sync
-            steam_path = get_linux_steam_path_sync()
-            if steam_path:
-                config_manager.add_launcher_path(LauncherPathName.STEAM, str(steam_path))
-                return str(steam_path)
-            return None
-
-    except (FileNotFoundError, ImportError) as e:
-        logger.debug(f"Could not find Steam install path: {e}")
-        return None
+    roots = steam_install_roots()
+    return str(roots[0]) if roots else None
 
 
-def get_steam_manual_paths() -> list[Path]:
-    """
-    Get manually configured Steam paths (sub-folders).
-
-    These are additional paths beyond the auto-detected Steam libraries.
-    Returns paths with steamapps/common appended if they don't have it.
-    """
-    manual_paths = []
-    configured_paths = config_manager.get_launcher_paths(LauncherPathName.STEAM)
-
-    for path_str in configured_paths:
-        path = Path(path_str)
-        # Check if this is a Steam root (has steamapps/common)
-        common_path = path / "steamapps" / "common"
-        if common_path.exists():
-            manual_paths.append(common_path)
-        # Or if path itself exists (user specified a custom games directory)
-        elif path.exists():
-            manual_paths.append(path)
-
-    return manual_paths
-
-
-def get_steam_libraries(steam_path):
-    logger.debug(f"Looking for Steam libraries in: {steam_path}")
-    library_folders_path = Path(steam_path) / "steamapps" / "libraryfolders.vdf"
-    logger.debug(f"Checking libraryfolders.vdf at: {library_folders_path}")
-
-    if not library_folders_path.exists():
-        default_path = Path(steam_path) / "steamapps" / "common"
-        logger.debug(
-            f"libraryfolders.vdf not found, using default path: {default_path}"
-        )
-        return [default_path]
-
-    libraries = []
-    with library_folders_path.open("r", encoding="utf-8") as file:
-        lines = file.readlines()
-        for line in lines:
-            if "path" in line:
-                path = line.split('"')[3]
-                library_path = Path(path) / "steamapps" / "common"
-                logger.debug(f"Found Steam library: {library_path}")
-                libraries.append(library_path)
-
-    logger.debug(f"Found total Steam libraries: {len(libraries)}")
-    for lib in libraries:
-        logger.debug(f"Steam library path: {lib}")
-    return libraries
+def get_steam_libraries(steam_path) -> list[Path]:
+    """``steamapps/common`` of every library listed by the Steam install at ``steam_path``."""
+    steam_path = Path(steam_path)
+    roots = VDFParser.library_roots_sync(steam_path / "steamapps" / "libraryfolders.vdf")
+    return [root / "steamapps" / "common" for root in roots or [steam_path]]
 
 
 async def _find_dlls_unfiltered(library_paths, launcher_name, dll_names) -> list[str]:
@@ -566,59 +490,6 @@ def auto_detect_launcher_path(launcher: LauncherPathName) -> str | None:
         return None
 
 
-def auto_detect_steam_library_paths() -> list[str]:
-    """
-    Auto-detect all Steam library paths by reading libraryfolders.vdf.
-
-    Unlike auto_detect_launcher_path (which only returns the primary install),
-    this reads Steam's libraryfolders.vdf to discover all library folders
-    across multiple drives.
-
-    Returns:
-        List of steamapps/common paths for all discovered libraries.
-        Empty list if Steam is not installed or detection fails.
-    """
-    # Determine the Steam install root (cross-platform).
-    if IS_WINDOWS:
-        # Windows: derive root from the registry-detected install path.
-        primary = auto_detect_launcher_path(LauncherPathName.STEAM)
-        if not primary:
-            return []
-        # primary is e.g. "C:\Program Files (x86)\Steam\steamapps\common"
-        steam_root = primary.replace("\\steamapps\\common", "").replace("/steamapps/common", "")
-    else:
-        # Linux: registry detection is unavailable, so probe common install
-        # locations (native + Flatpak Steam) instead (Issue #228).
-        from dlss_updater.linux_paths import get_linux_steam_path_sync
-
-        steam_path = get_linux_steam_path_sync()
-        if not steam_path:
-            return []
-        steam_root = str(steam_path)
-
-    # Use existing get_steam_libraries to parse libraryfolders.vdf
-    libraries = get_steam_libraries(steam_root)
-
-    # get_steam_libraries returns Path objects of steamapps/common dirs
-    paths = []
-    for lib_path in libraries:
-        path_str = str(lib_path)
-        if Path(path_str).exists():
-            paths.append(path_str)
-            logger.debug(f"Auto-detected Steam library: {path_str}")
-        else:
-            logger.debug(f"Steam library path does not exist, skipping: {path_str}")
-
-    if not paths:
-        # Fallback to the default steamapps/common under the Steam root
-        fallback = str(Path(steam_root) / "steamapps" / "common")
-        if Path(fallback).exists():
-            paths = [fallback]
-
-    logger.info(f"Auto-detected {len(paths)} Steam library path(s)")
-    return paths
-
-
 async def auto_detect_all_launcher_paths() -> dict[LauncherPathName, str | None]:
     """
     Auto-detect paths for all launchers that support registry detection.
@@ -800,7 +671,7 @@ async def scan_games_for_dlls_parallel(
     return results
 
 
-async def enumerate_steam_games_fast(steam_path: str) -> list[dict[str, Any]]:
+async def enumerate_steam_games_fast(libraries: list[Path]) -> list[dict[str, Any]]:
     """
     Enumerate Steam games using appmanifest files (FAST).
 
@@ -810,13 +681,13 @@ async def enumerate_steam_games_fast(steam_path: str) -> list[dict[str, Any]]:
     - No directory traversal needed for enumeration
 
     Args:
-        steam_path: Steam installation path
+        libraries: Steam library root folders
 
     Returns:
         List of game dicts with: app_id, name, path, steamapps_dir
     """
     try:
-        games = await VDFParser.enumerate_steam_games(Path(steam_path))
+        games = await VDFParser.enumerate_libraries([lib / "steamapps" for lib in libraries])
         logger.info(f"Fast enumeration found {len(games)} Steam games via appmanifest")
         return games
     except Exception as e:
@@ -829,40 +700,30 @@ def _steam_dir_key(path) -> str:
     return str(Path(path)).lower()
 
 
-def _unique_manual_steam_paths(steam_libraries: list[Path]) -> list[Path]:
-    """Configured Steam paths not already covered by the auto-detected libraries.
+def _steam_scan_folders() -> tuple[list[Path], list[Path], Callable[[str], bool] | None]:
+    """``(library roots, extra folders to walk, exclusion filter)`` for a Steam scan.
 
-    Synchronous (exists()/resolve() probes) - run on a worker thread.
-    Resolves symlinks/case before comparing: on Linux, Steam's default install
-    (~/.steam/steam) is commonly a symlink to ~/.local/share/Steam, and
-    comparing raw strings would treat them as two different libraries (#240).
+    Synchronous (registry/filesystem probes) - run on a worker thread.
     """
-    manual_paths = get_steam_manual_paths()
-    if not manual_paths:
-        return []
+    from .launcher_folders import get_launcher_folders, steam_exclusion_filter
 
-    def _resolved_lower(path: Path) -> str:
-        try:
-            return str(path.resolve()).lower()
-        except OSError:
-            return str(path).lower()
-
-    auto_detected_libs = {_resolved_lower(lib) for lib in steam_libraries}
-
-    unique_manual_paths = []
-    for manual_path in manual_paths:
-        manual_str = _resolved_lower(manual_path)
-        is_duplicate = any(
-            manual_str.startswith(auto_lib) or auto_lib.startswith(manual_str)
-            for auto_lib in auto_detected_libs
-        )
-        if not is_duplicate:
-            unique_manual_paths.append(manual_path)
-    return unique_manual_paths
+    libraries: list[Path] = []
+    extra_folders: list[Path] = []
+    for folder in get_launcher_folders(LauncherPathName.STEAM):
+        if folder.excluded or not folder.available:
+            continue
+        path = Path(folder.path)
+        if folder.found_by_steam:
+            libraries.append(path)
+        else:
+            common = path / "steamapps" / "common"
+            extra_folders.append(common if common.is_dir() else path)
+    return libraries, extra_folders, steam_exclusion_filter()
 
 
 async def scan_steam_fast(
-    steam_path: str,
+    libraries: list[Path],
+    extra_folders: list[Path],
     dll_names: list[str],
     app_id_map: dict[str, int] | None = None,
 ) -> list[str]:
@@ -873,11 +734,11 @@ async def scan_steam_fast(
     - Old: Walk entire Steam library (millions of files)
     - New: Parse manifests (hundreds of small files) + scan only game folders
 
-    Also merges auto-detected Steam libraries with manually configured paths.
     The result is NOT whitelist-filtered; the caller filters it once.
 
     Args:
-        steam_path: Steam installation path
+        libraries: Steam library roots, scanned through their manifests
+        extra_folders: User-added folders outside those libraries, walked in full
         dll_names: List of DLL names to search for
         app_id_map: Optional dict filled with ``{_steam_dir_key(game dir):
             app_id}`` for every enumerated game, so app-ID resolution can reuse
@@ -889,21 +750,13 @@ async def scan_steam_fast(
     dll_names_lower = frozenset(d.lower() for d in dll_names)
     all_dlls = []
 
-    # Step 1: Enumerate installed games via appmanifest (fast) - auto-detection
-    games = await enumerate_steam_games_fast(steam_path)
+    # Step 1: Enumerate installed games via appmanifest (fast)
+    games = await enumerate_steam_games_fast(libraries)
 
     if app_id_map is not None:
         for game in games:
             if game.get('app_id'):
                 app_id_map.setdefault(_steam_dir_key(game['path']), game['app_id'])
-
-    # libraryfolders.vdf is read ONCE and used for both the fallback scan and
-    # the manual-path de-duplication below (it used to be read twice).
-    steam_libraries: list[Path] = []
-    if steam_path:
-        steam_libraries = await anyio.to_thread.run_sync(
-            get_steam_libraries, steam_path, limiter=thread_io
-        )
 
     if games:
         # Step 2: Scan game directories in parallel
@@ -915,22 +768,19 @@ async def scan_steam_fast(
             all_dlls.extend(data['dlls'])
 
         logger.info(f"Found {len(all_dlls)} DLLs in {len(scan_results)} Steam games (auto-detected)")
-    else:
+    elif libraries:
         logger.warning("No Steam games found via appmanifest, using library scan")
         # Fallback to legacy scanning
-        all_dlls = await scan_steam_libraries_parallel(steam_libraries, dll_names)
+        all_dlls = await scan_steam_libraries_parallel(
+            [lib / "steamapps" / "common" for lib in libraries], dll_names
+        )
 
-    # Step 3: Also scan manually configured Steam paths (sub-folders) that the
-    # auto-detected libraries don't already cover.
-    unique_manual_paths = await anyio.to_thread.run_sync(
-        _unique_manual_steam_paths, steam_libraries, limiter=thread_io
-    )
-
-    if unique_manual_paths:
-        logger.info(f"Scanning {len(unique_manual_paths)} additional manual Steam paths...")
+    # Step 3: Also scan user-added folders Steam's own libraries don't cover.
+    if extra_folders:
+        logger.info(f"Scanning {len(extra_folders)} additional manual Steam paths...")
         # Unfiltered: find_all_dlls whitelist-filters the whole Steam result
         # once (filtering here too checked every manual-path DLL twice).
-        manual_dlls = await _find_dlls_unfiltered(unique_manual_paths, "Steam (Manual)", dll_names)
+        manual_dlls = await _find_dlls_unfiltered(extra_folders, "Steam (Manual)", dll_names)
         all_dlls.extend(manual_dlls)
         logger.info(f"Found {len(manual_dlls)} DLLs in manual Steam paths")
 
@@ -1215,10 +1065,17 @@ async def find_all_dlls(progress_callback=None):
     # Define async functions for each launcher
     async def scan_steam():
         # Registry / filesystem probe - keep it off the event loop.
-        steam_path = await anyio.to_thread.run_sync(get_steam_install_path, limiter=thread_io)
-        if steam_path:
+        libraries, extra_folders, is_excluded = await anyio.to_thread.run_sync(
+            _steam_scan_folders, limiter=thread_io
+        )
+        if libraries or extra_folders:
             # Use optimized appmanifest-based scanning (FAST)
-            all_steam_dlls = await scan_steam_fast(steam_path, dll_names, steam_app_id_map)
+            all_steam_dlls = await scan_steam_fast(
+                libraries, extra_folders, dll_names, steam_app_id_map
+            )
+            # A user-added folder can contain a library that is switched off.
+            if is_excluded is not None:
+                all_steam_dlls = [dll for dll in all_steam_dlls if not is_excluded(str(dll))]
             # Whitelist-filter the whole Steam result exactly once.
             return await _filter_whitelisted(all_steam_dlls, "Steam")
         return []
@@ -1273,9 +1130,8 @@ async def find_all_dlls(progress_callback=None):
     # Create tasks for all launchers and register them for shutdown tracking
     # This ensures tasks are cancelled gracefully during application shutdown.
     #
-    # Auto-detection (get_steam_install_path / get_ubisoft_install_path inside
-    # the scan_* tasks) can add_launcher_path once per detected launcher, each
-    # of which would otherwise rewrite config.toml. Wrap the whole concurrent
+    # Auto-detection (get_ubisoft_install_path inside the scan_* tasks) can
+    # add_launcher_path, which would otherwise rewrite config.toml each time. Wrap the whole concurrent
     # scan in a single deferred_save() batch so the file is rewritten at most
     # once when detection completes, regardless of how many paths were added.
     with config_manager.deferred_save():

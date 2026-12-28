@@ -19,6 +19,7 @@ import time
 import anyio
 import flet as ft
 
+from dlss_updater.ui_flet.components.dialogs import close_dialog
 from dlss_updater.concurrency_limiters import thread_io
 from dlss_updater.database import db_manager, DLLBackup
 from dlss_updater.models import GameWithBackupCount, GameDLLBackup
@@ -1066,6 +1067,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
 
     async def _on_clear_all_clicked(self, e):
         """Handle clear all backups button click"""
+        ft.context.disable_auto_update()
         # Count current backups
         if not self.backups or len(self.backups) == 0:
             # Show info dialog if no backups - create without actions first
@@ -1075,7 +1077,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
             )
             # Add actions after dialog variable exists
             info_dialog.actions = [
-                ft.TextButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                ft.TextButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
             ]
             self._page_ref.show_dialog(info_dialog)
             return
@@ -1109,7 +1111,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
         confirm_dialog.actions = [
             ft.TextButton(
                 "Cancel",
-                on_click=lambda e: self._page_ref.pop_dialog(),
+                on_click=lambda e: close_dialog(self._page_ref),
             ),
             ft.Button(
                 "Clear All",
@@ -1161,7 +1163,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
                 actions=[
                     ft.TextButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog(),
+                        on_click=lambda e: close_dialog(self._page_ref),
                     ),
                 ],
             )
@@ -1183,7 +1185,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
                 actions=[
                     ft.TextButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog(),
+                        on_click=lambda e: close_dialog(self._page_ref),
                     ),
                 ],
             )
@@ -1236,7 +1238,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
         dialog.actions = [
             ft.TextButton(
                 "Cancel",
-                on_click=lambda e: self._page_ref.pop_dialog(),
+                on_click=lambda e: close_dialog(self._page_ref),
             ),
             ft.Button(
                 "Restore",
@@ -1297,7 +1299,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
                 actions=[
                     ft.TextButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog(),
+                        on_click=lambda e: close_dialog(self._page_ref),
                     ),
                 ],
             )
@@ -1318,7 +1320,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
                 actions=[
                     ft.TextButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog(),
+                        on_click=lambda e: close_dialog(self._page_ref),
                     ),
                 ],
             )
@@ -1350,7 +1352,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
         dialog.actions = [
             ft.TextButton(
                 "Cancel",
-                on_click=lambda e: self._page_ref.pop_dialog(),
+                on_click=lambda e: close_dialog(self._page_ref),
             ),
             ft.Button(
                 "Delete",
@@ -1385,7 +1387,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
                 actions=[
                     ft.TextButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog(),
+                        on_click=lambda e: close_dialog(self._page_ref),
                     ),
                 ],
             )
@@ -1404,7 +1406,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
                 actions=[
                     ft.TextButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog(),
+                        on_click=lambda e: close_dialog(self._page_ref),
                     ),
                 ],
             )
@@ -1501,7 +1503,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
         dialog.actions = [
             ft.TextButton(
                 "Cancel",
-                on_click=lambda e: self._page_ref.pop_dialog(),
+                on_click=lambda e: close_dialog(self._page_ref),
             ),
             ft.Button(
                 "Restore All",
@@ -1582,7 +1584,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
                 actions=[
                     ft.TextButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog(),
+                        on_click=lambda e: close_dialog(self._page_ref),
                     ),
                 ],
             )
@@ -1601,7 +1603,7 @@ class BackupsView(ThemeAwareMixin, ft.Column):
                 actions=[
                     ft.TextButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog(),
+                        on_click=lambda e: close_dialog(self._page_ref),
                     ),
                 ],
             )

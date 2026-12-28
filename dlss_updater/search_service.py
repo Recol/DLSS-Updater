@@ -18,14 +18,15 @@ Thread Safety:
 - Uses threading.Lock for free-threaded Python 3.14 compatibility
 - Database access goes through DatabaseManager's thread-local sqlite3 connections
 
-Library Versions (checked 2026-12-20):
-- rapidfuzz 3.14.7 (optional, fuzzy matching)
+Library Versions (checked 2026-12-28):
+- rapidfuzz 4.0.1 (typo-tolerant, fuzzy matching)
 """
 
 import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -393,6 +394,34 @@ class SearchResultCache:
                 "size": len(self._cache),
                 "max_size": self._max_size
             }
+
+
+def fuzzy_name_matches(query: str, names: Sequence[str], threshold: int = 82) -> list[int]:
+    """Indexes of the names that look like a misspelt ``query``, best first.
+
+    Every word of the query has to resemble some word of the name. A whole-string
+    scorer (``fuzz.WRatio``) lets one shared token carry the match: "remnant 2"
+    scored Red Dead Redemption 2 above Remnant II. The second comparison ignores
+    spaces, for "spiderman" and "witcher3".
+    """
+    from rapidfuzz import fuzz, utils
+
+    words = utils.default_process(query).split()
+    joined = "".join(words)
+    if len(joined) < 3:
+        return []
+    scored = []
+    for index, name in enumerate(names):
+        name_words = utils.default_process(name).split()
+        if not name_words:
+            continue
+        score = min(max(fuzz.ratio(w, n) for n in name_words) for w in words)
+        name_joined = "".join(name_words)
+        if len(joined) >= 4 and len(name_joined) >= len(joined):
+            score = max(score, fuzz.partial_ratio(joined, name_joined))
+        if score >= threshold:
+            scored.append((-score, index))
+    return [index for _, index in sorted(scored)]
 
 
 # =============================================================================

@@ -12,11 +12,19 @@ from pathlib import Path
 import anyio
 import flet as ft
 
+from dlss_updater.ui_flet.components.dialogs import close_dialog
 from dlss_updater.concurrency_limiters import thread_io
 from dlss_updater.ui_flet.url_opener import open_url_async
 
 
 from dlss_updater.config import config_manager, LauncherPathName, get_config_path
+from dlss_updater.launcher_folders import (
+    AddFolderResult,
+    add_launcher_folder,
+    LAUNCHER_DB_NAMES,
+    hidden_game_filter,
+    remove_launcher_folders,
+)
 from dlss_updater.models import ScanCacheData, GameCardData, DLLInfo, encode_json, decode_json, format_json
 from dlss_updater.ui_flet.components.launcher_card import LauncherCard
 from dlss_updater.ui_flet.components.loading_overlay import LoadingOverlay
@@ -102,8 +110,6 @@ class MainView(ft.Column):
         # to the active page so the underlying Win32 IFileOpenDialog is owned
         # by the Flet window (valid hwndOwner), which keeps Windows 11's
         # per-app HDR auto-arbitration from disabling HDR (Issue #216).
-        self.current_launcher_selecting: LauncherPathName | None = None
-        self.is_adding_subfolder: bool = False  # Track if adding subfolder vs setting primary path
 
         # Loading overlay
         self.loading_overlay = LoadingOverlay()
@@ -168,12 +174,6 @@ class MainView(ft.Column):
         self.last_scan_timestamp: str | None = None
         self.scan_cache_path = Path(get_config_path()).parent / "scan_cache.json"
 
-        # Launcher paths whose filesystem-validating set_paths() was deferred
-        # off the startup critical path (populated by _create_launcher_list when
-        # defer_paths=True, drained by _populate_launcher_paths_deferred after
-        # first paint).
-        self._deferred_launcher_paths: dict[LauncherPathName, list[str]] = {}
-
         # View instances (will be created in _build_ui)
         self.launchers_view = None
         self.games_view = None
@@ -227,8 +227,7 @@ class MainView(ft.Column):
         await self._build_ui()
 
         # Populate launcher-card path displays off the startup critical path.
-        # LauncherCard.set_paths() runs blocking filesystem existence checks per
-        # card; the Launchers view isn't visible at startup (the hub is), so the
+        # LauncherCard.refresh_folders() runs filesystem checks per card; the Launchers view isn't visible at startup (the hub is), so the
         # seeded-but-undisplayed cards are filled in by this background task.
         from dlss_updater.task_registry import register_task as _register_task
         _register_task(
@@ -282,7 +281,7 @@ class MainView(ft.Column):
         app_bar = await self._create_app_bar()
 
         # Create launcher view (with existing cards and action buttons).
-        # defer_paths=True keeps the per-card set_paths() filesystem validation
+        # defer_paths=True keeps the per-card folder probes
         # off the startup critical path — see _populate_launcher_paths_deferred.
         self.launchers_view = await self._create_launchers_view(defer_paths=True)
         self._mark_rebuilt_on_attach(self.launchers_view)
@@ -298,6 +297,7 @@ class MainView(ft.Column):
             on_scope_changed=self._set_update_scope,
             on_ignore_changed=self.refresh_update_status_pill,
             on_rescanned=self._mark_library_rescanned,
+            on_scan=self.run_scan,
         )
 
         # Create backups view
@@ -559,9 +559,30 @@ class MainView(ft.Column):
                 self.backups_view._backups_loaded = False
 
     def _on_keyboard_event(self, e: ft.KeyboardEvent):
-        """Handle keyboard events for navigation."""
-        if self.navigation_controller:
+        """Ctrl+F searches games, F5 scans, Escape backs out."""
+        # Fires for every key press, typing included. Whatever a shortcut
+        # changes is flushed by the code it calls, so skip the auto-update:
+        # it would redraw the whole page per keystroke.
+        ft.context.disable_auto_update()
+        if e.key == ft.KeyboardKey.F5 or (e.key == ft.KeyboardKey.F and e.ctrl and not e.alt):
+            if self._bulk_run_active or self._is_dialog_open():
+                return
+            self._page_ref.run_task(
+                self.run_scan if e.key == ft.KeyboardKey.F5 else self._open_game_search
+            )
+        elif self.navigation_controller:
             self.navigation_controller.handle_keyboard(e)
+
+    def _is_dialog_open(self) -> bool:
+        """Whether an AlertDialog is up (snackbars share the same stack)."""
+        return any(
+            isinstance(d, ft.AlertDialog) and d.open for d in self._page_ref._dialogs.controls
+        )
+
+    async def _open_game_search(self) -> None:
+        if self.navigation_controller and self.games_view:
+            await self.navigation_controller.navigate_to(NavigationController.GAMES)
+            await self.games_view.focus_search()
 
     def _create_action_button(
         self,
@@ -642,7 +663,7 @@ class MainView(ft.Column):
         """Create the launchers view with cards and action buttons.
 
         Args:
-            defer_paths: When True, per-card set_paths() (which runs blocking
+            defer_paths: When True, refresh_folders() (which runs blocking
                 filesystem existence checks) is NOT awaited here; paths are
                 seeded cheaply and displayed later by
                 _populate_launcher_paths_deferred. Only the startup build passes
@@ -849,6 +870,11 @@ class MainView(ft.Column):
         text_widget.value = f"{count} configured"
         text_widget.color = MD3Colors.get_on_surface_variant(is_dark)
         self.launchers_configured_pill.bgcolor = MD3Colors.get_surface_container(is_dark)
+        if is_view_attached(self.launchers_view):
+            try:
+                self.launchers_configured_pill.update()
+            except RuntimeError:
+                pass  # never mounted yet
 
     def _create_header_icon_button(
         self,
@@ -1271,6 +1297,7 @@ class MainView(ft.Column):
         command = SelfUpdater.install_command(path)
 
         async def copy_command(e):
+            ft.context.disable_auto_update()
             # Flet 0.86 exposes the clipboard as a Service, not a page method.
             try:
                 await ft.Clipboard().set(command)
@@ -1314,7 +1341,7 @@ class MainView(ft.Column):
             bgcolor=MD3Colors.get_surface(is_dark),
             actions=[
                 ft.TextButton("Copy command", on_click=copy_command),
-                ft.FilledButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                ft.FilledButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
             ],
         )
         # show_dialog() flushes the dialog stack itself.
@@ -1466,7 +1493,7 @@ class MainView(ft.Column):
         # doesn't wipe the "N games" count pills - this is the only place
         # that state lives (it isn't persisted anywhere outside the cards).
         old_games_data = {
-            enum: card.games_data for enum, card in self.launcher_cards.items()
+            enum: card.all_games for enum, card in self.launcher_cards.items()
         }
 
         # Unregister the old cards from the theme registry before dropping
@@ -1544,6 +1571,7 @@ class MainView(ft.Column):
 
     async def _on_dismiss_discord_banner(self, e):
         """Dismiss banner and persist preference"""
+        ft.context.disable_auto_update()
         config_manager.set_discord_banner_dismissed(True)
         if self.discord_banner:
             self._page_ref.pop_dialog()
@@ -1558,6 +1586,7 @@ class MainView(ft.Column):
 
     async def _on_show_discord_invite_clicked(self, e):
         """Handle Show Discord Invite menu click"""
+        ft.context.disable_auto_update()
         config_manager.set_discord_banner_dismissed(False)
         await self.show_discord_banner()
 
@@ -1565,8 +1594,8 @@ class MainView(ft.Column):
         """Create the scrollable list of launcher cards.
 
         Args:
-            defer_paths: When True, set_paths() (filesystem-validating) is not
-                awaited per card; each card's current_paths is seeded cheaply
+            defer_paths: When True, refresh_folders() (filesystem probes) is not
+                awaited; each card's current_paths is seeded cheaply
                 (so the header "N configured" pill is accurate immediately) and
                 the display is filled in later by
                 _populate_launcher_paths_deferred.
@@ -1586,22 +1615,18 @@ class MainView(ft.Column):
                 page=self._page_ref,
                 logger=self.logger,
                 on_path_removed=self._on_launcher_path_removed,
+                on_library_toggled=self._on_steam_library_toggled,
             )
 
-            # Load existing paths from config (multi-path support)
-            current_paths = config_manager.get_launcher_paths(config["enum"])
-            if current_paths:
-                if defer_paths:
-                    # Seed current_paths now (cheap, no I/O) so the header
-                    # "N configured" pill is accurate immediately, but defer the
-                    # filesystem-validating set_paths() display refresh.
-                    card.current_paths = list(current_paths)
-                    self._deferred_launcher_paths[config["enum"]] = current_paths
-                else:
-                    await card.set_paths(current_paths)
+            # Seed from the config (cheap, no I/O) so the header "N configured"
+            # pill is right immediately; refresh_folders() fills in the rest.
+            card.current_paths = config_manager.get_launcher_paths(config["enum"])
 
             self.launcher_cards[config["enum"]] = card
             launcher_cards.append(card)
+
+        if not defer_paths:
+            await self._refresh_all_launcher_folders()
 
         # Banner-card grid (Option B): 1-up narrow, 2-up medium, 3-up wide —
         # matching the games grid's density rhythm. Every card has the same
@@ -1651,20 +1676,15 @@ class MainView(ft.Column):
     def _create_add_subfolder_handler(self, launcher: LauncherPathName):
         """Create add subfolder click handler for specific launcher"""
         async def handler(e):
-            self.current_launcher_selecting = launcher
-            self.is_adding_subfolder = True  # Add subfolder adds to existing paths
-
             if IS_LINUX:
                 # On Linux, show a text input dialog since native file pickers
                 # may not work properly with WSLg or some desktop environments
                 await self._show_path_input_dialog(launcher)
             else:
                 # On Windows, use the native file picker (Flet 0.80.4+ async API)
-                path = await ft.FilePicker().get_directory_path(dialog_title="Add Sub-Folder")
+                path = await ft.FilePicker().get_directory_path(dialog_title="Add Folder")
                 if path:
-                    await self._handle_folder_selected(path, launcher, is_adding=True)
-                self.current_launcher_selecting = None
-                self.is_adding_subfolder = False
+                    await self._add_launcher_folder(path, launcher)
         return handler
 
     async def _show_path_input_dialog(self, launcher: LauncherPathName):
@@ -1682,7 +1702,7 @@ class MainView(ft.Column):
         async def on_submit(e):
             raw = path_input.value.strip()
             if not raw:
-                path_input.error_text = "Please enter a path"
+                path_input.error = "Please enter a path"
                 # Only the field changed - flush it alone (an explicit update
                 # also suppresses the handler's full-page auto-update).
                 path_input.update()
@@ -1694,17 +1714,7 @@ class MainView(ft.Column):
             # Validate the path exists and is accessible
             if Path(path).is_dir():
                 self._page_ref.pop_dialog()
-                # Add the path to the launcher (config also normalizes)
-                added = config_manager.add_launcher_path(launcher, path)
-                if added:
-                    all_paths = config_manager.get_launcher_paths(launcher)
-                    card = self.launcher_cards.get(launcher)
-                    if card:
-                        await card.set_paths(all_paths)
-                    self._update_launchers_configured_pill()
-                    await self._show_snackbar(f"Path added: {path}")
-                else:
-                    await self._show_snackbar("Path already exists or limit reached")
+                await self._add_launcher_folder(path, launcher)
             elif is_flatpak():
                 # Inside the Flatpak sandbox a real folder outside the granted
                 # filesystem looks like it "doesn't exist". Guide the user to
@@ -1712,7 +1722,7 @@ class MainView(ft.Column):
                 self._page_ref.pop_dialog()
                 await self._show_flatpak_permission_dialog(path)
             else:
-                path_input.error_text = "Directory does not exist"
+                path_input.error = "Directory does not exist"
                 path_input.update()
 
         dialog = ft.AlertDialog(
@@ -1738,13 +1748,25 @@ class MainView(ft.Column):
                 width=400,
             ),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda e: self._page_ref.pop_dialog()),
+                ft.TextButton("Cancel", on_click=lambda e: close_dialog(self._page_ref)),
                 ft.FilledButton("Add", on_click=on_submit),
             ],
             actions_alignment=ft.MainAxisAlignment.END,
         )
 
         self._page_ref.show_dialog(dialog)
+
+    async def _refresh_all_launcher_folders(self) -> None:
+        """Reload every card's folders concurrently; one failure doesn't stop the rest."""
+        async def refresh(card: LauncherCard) -> None:
+            try:
+                await card.refresh_folders()
+            except Exception as e:
+                self.logger.debug(f"Folder refresh failed for {card.name}: {e}")
+
+        async with anyio.create_task_group() as tg:
+            for card in self.launcher_cards.values():
+                tg.start_soon(refresh, card)
 
     async def _load_games_background(self, force: bool = False):
         """Load games in background - non-blocking for tab switch."""
@@ -1763,31 +1785,15 @@ class MainView(ft.Column):
     async def _populate_launcher_paths_deferred(self):
         """Populate launcher-card path displays off the startup critical path.
 
-        LauncherCard.set_paths() runs blocking filesystem existence checks
-        (_validate_paths_async) per card; awaiting it for every configured
-        launcher inside _create_launcher_list serialised that I/O on the startup
-        path. The Launchers view isn't visible at startup (the hub is), so the
-        seeded-but-undisplayed cards are filled in here instead. Each card's
-        current_paths was already seeded in _create_launcher_list, so the header
-        "N configured" pill is correct in the meantime; this fills in the
-        per-path chips and validity status. If the user reaches the Launchers
-        view before this runs, set_paths() renders the chips live (the card is
-        attached by then).
+        LauncherCard.refresh_folders() probes the filesystem (and reads Steam's
+        library list), so it runs here instead of on the startup path. The
+        Launchers view isn't visible at startup (the hub is). Each card's
+        current_paths was already seeded from the config, so the header
+        "N configured" pill is close in the meantime; Steam counts as
+        configured once its own libraries are found.
         """
-        deferred = self._deferred_launcher_paths
-        self._deferred_launcher_paths = {}
-        if deferred:
-            for enum, paths in deferred.items():
-                card = self.launcher_cards.get(enum)
-                if not card:
-                    continue
-                try:
-                    await card.set_paths(paths)
-                except Exception as e:
-                    self.logger.debug(f"Deferred launcher set_paths failed for {enum}: {e}")
-            # Restyle/refresh the header "N configured" pill (count already correct
-            # from the seed; this keeps it in sync after the deferred population).
-            self._update_launchers_configured_pill()
+        await self._refresh_all_launcher_folders()
+        self._update_launchers_configured_pill()
 
         # Seed the per-card "N games" pills from the cached scan results loaded
         # by _load_scan_cache(). games_data lives only on the cards themselves,
@@ -1800,88 +1806,73 @@ class MainView(ft.Column):
             except Exception as e:
                 self.logger.debug(f"Deferred launcher game-count seed failed: {e}")
 
-    async def _handle_folder_selected(self, path: str, launcher: LauncherPathName, is_adding: bool = False):
-        """Handle folder selection result (Flet 0.80.4+ direct call pattern)"""
-        self.logger.info(f"{'Adding' if is_adding else 'Setting'} path for {launcher.name}: {path}")
+    async def _add_launcher_folder(self, path: str, launcher: LauncherPathName) -> None:
+        """Add a folder the user picked, and say what happened."""
+        self.logger.info(f"Adding path for {launcher.name}: {path}")
 
         # Check if running in Flatpak and path is inaccessible
         if IS_LINUX and is_flatpak() and not os.access(path, os.R_OK):
             await self._show_flatpak_permission_dialog(path)
             return
 
-        card = self.launcher_cards.get(launcher)
-
-        if is_adding:
-            # Add as sub-folder (append to existing paths)
-            added = config_manager.add_launcher_path(launcher, path)
-            if added:
-                # Get updated paths and refresh card
-                all_paths = config_manager.get_launcher_paths(launcher)
-                if card:
-                    await card.set_paths(all_paths)
-                self._update_launchers_configured_pill()
-                await self._show_snackbar(f"Sub-folder added to {card.name}")
-            else:
-                # Path already exists or limit reached
-                from dlss_updater.models import MAX_PATHS_PER_LAUNCHER
-                current_count = len(config_manager.get_launcher_paths(launcher))
-                if current_count >= MAX_PATHS_PER_LAUNCHER:
-                    await self._show_snackbar(f"Maximum {MAX_PATHS_PER_LAUNCHER} paths reached for {card.name}")
-                else:
-                    await self._show_snackbar(f"Path already exists for {card.name}")
-        else:
-            # Browse: set as primary path (keeps other paths if any)
-            current_paths = config_manager.get_launcher_paths(launcher)
-            if current_paths:
-                # Replace first path, keep others
-                current_paths[0] = path
-                config_manager.set_launcher_paths(launcher, current_paths)
-            else:
-                # No existing paths, add this one
-                config_manager.add_launcher_path(launcher, path)
-
-            # Get updated paths and refresh card
-            all_paths = config_manager.get_launcher_paths(launcher)
-            if card:
-                await card.set_paths(all_paths)
+        result = await anyio.to_thread.run_sync(
+            add_launcher_folder, launcher, path, limiter=thread_io
+        )
+        card = self.launcher_cards[launcher]
+        if result in (AddFolderResult.ADDED, AddFolderResult.SWITCHED_ON):
+            await card.refresh_folders()
             self._update_launchers_configured_pill()
-            await self._show_snackbar(f"Path updated for {card.name}")
+
+        if result == AddFolderResult.SWITCHED_ON:
+            await self._on_steam_library_toggled(path, True)
+        elif result == AddFolderResult.ADDED:
+            await self._show_rescan_snackbar(f"Folder added to {card.name}")
+            await self._after_folders_changed()
+        elif result == AddFolderResult.ALREADY_IN_STEAM:
+            await self._show_snackbar("Steam already lists this library, so it's included")
+        else:
+            await self._show_snackbar(f"That folder is already in {card.name}")
 
     def _create_reset_handler(self, launcher: LauncherPathName):
         """Create reset click handler for specific launcher"""
         async def handler(e):
+            ft.context.disable_auto_update()
             await self._on_reset_clicked(launcher)
         return handler
 
     async def _on_reset_clicked(self, launcher: LauncherPathName):
-        """Handle reset button click - clears all paths for the launcher"""
-        card = self.launcher_cards.get(launcher)
-        path_count = len(config_manager.get_launcher_paths(launcher))
+        """Handle reset button click - removes every user-added folder"""
+        card = self.launcher_cards[launcher]
+        added_count = sum(1 for f in card.folders if not f.found_by_steam)
+        if not added_count:
+            await self._show_snackbar(f"No added folders to remove from {card.name}")
+            return
 
         # Show confirmation dialog
         async def confirm_reset(e):
+            ft.context.disable_auto_update()
             self._page_ref.pop_dialog()
-            # Clear all paths for this launcher
-            config_manager.set_launcher_paths(launcher, [])
+            await anyio.to_thread.run_sync(remove_launcher_folders, launcher, limiter=thread_io)
+            await card.refresh_folders()
+            await self._show_snackbar(
+                f"Added folders removed from {card.name} — their games are hidden. Backups are kept.",
+                duration=5000,
+            )
+            await self._after_folders_changed()
 
-            if card:
-                await card.set_paths([])
-                self._update_launchers_configured_pill()
-                await self._show_rescan_snackbar(f"All paths cleared for {card.name}")
-
-        # Customize message based on path count
-        if path_count > 1:
-            content_text = f"This will clear all {path_count} paths for {card.name}. Continue?"
-        else:
-            content_text = f"This will clear the path for {card.name}. Continue?"
+        folders_text = "the folder" if added_count == 1 else f"all {added_count} folders"
+        content_text = f"This will remove {folders_text} you added to {card.name}."
+        if launcher == LauncherPathName.STEAM:
+            content_text += " Libraries found by Steam stay; switch those off individually."
+        content_text += " No game files are deleted."
 
         dialog = ft.AlertDialog(
             modal=True,
-            title=ft.Text("Reset Paths?"),
+            title=ft.Text("Remove Folders?"),
             content=ft.Text(content_text),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda e: self._page_ref.pop_dialog()),
-                ft.FilledButton("Reset", on_click=confirm_reset),
+                ft.TextButton("Cancel", on_click=lambda e: close_dialog(self._page_ref)),
+                ft.FilledButton("Remove", on_click=confirm_reset),
             ],
         )
 
@@ -1913,6 +1904,7 @@ class MainView(ft.Column):
 
         async def copy_command(e):
             """Copy the override command to clipboard"""
+            ft.context.disable_auto_update()
             try:
                 await ft.Clipboard().set(override_cmd)
                 await self._show_snackbar("Command copied to clipboard")
@@ -1941,7 +1933,7 @@ class MainView(ft.Column):
             ], tight=True, spacing=4),
             actions=[
                 ft.TextButton("Copy Command", on_click=copy_command),
-                ft.FilledButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                ft.FilledButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
             ],
         )
 
@@ -2000,7 +1992,7 @@ class MainView(ft.Column):
             content=ft.Text(body, size=14, color=MD3Colors.get_text_primary(is_dark)),
             bgcolor=MD3Colors.get_surface(is_dark),
             actions=[
-                ft.FilledButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                ft.FilledButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
             ],
         )
         # show_dialog() flushes the dialog stack itself.
@@ -2368,6 +2360,7 @@ class MainView(ft.Column):
 
             # Parse DLL dict and update launcher cards
             await self._populate_launcher_cards(dll_dict)
+            await self._reload_games()
 
             # Count unique games (group DLLs by game root)
             unique_games = set()
@@ -2401,7 +2394,7 @@ class MainView(ft.Column):
                 actions=[
                     ft.FilledButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog()
+                        on_click=lambda e: close_dialog(self._page_ref)
                     ),
                 ],
             )
@@ -2414,29 +2407,13 @@ class MainView(ft.Column):
         Args:
             dll_dict: Dictionary from scanner with launcher -> list of DLL paths
         """
-        # Map enum values to scanner dict keys
-        # Scanner uses keys like "Steam", "EA Launcher", etc. (see scanner.py line 183-194)
-        enum_to_scanner_key = {
-            LauncherPathName.STEAM: "Steam",
-            LauncherPathName.EA: "EA Launcher",
-            LauncherPathName.UBISOFT: "Ubisoft Launcher",
-            LauncherPathName.EPIC: "Epic Games Launcher",
-            LauncherPathName.GOG: "GOG Launcher",
-            LauncherPathName.BATTLENET: "Battle.net Launcher",
-            LauncherPathName.XBOX: "Xbox Launcher",
-            LauncherPathName.CUSTOM1: "Custom Folder 1",
-            LauncherPathName.CUSTOM2: "Custom Folder 2",
-            LauncherPathName.CUSTOM3: "Custom Folder 3",
-            LauncherPathName.CUSTOM4: "Custom Folder 4",
-        }
-
         # Group games by launcher
         # dll_dict structure: {launcher_key: [dll_paths...]}
         # We need to convert this to: {launcher_enum: [{name, path, dlls: [...]}]}
 
         for launcher_config in self.launcher_configs:
             launcher_enum = launcher_config["enum"]
-            launcher_key = enum_to_scanner_key.get(launcher_enum)
+            launcher_key = LAUNCHER_DB_NAMES.get(launcher_enum)
 
             # Get DLLs for this launcher
             dlls_for_launcher = dll_dict.get(launcher_key, []) if launcher_key else []
@@ -2549,7 +2526,7 @@ class MainView(ft.Column):
                 actions=[
                     ft.FilledButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog()
+                        on_click=lambda e: close_dialog(self._page_ref)
                     ),
                 ],
             )
@@ -2573,7 +2550,7 @@ class MainView(ft.Column):
                     "update all discovered games in one go?"
                 ),
                 actions=[
-                    ft.TextButton("Cancel", on_click=lambda e: self._page_ref.pop_dialog()),
+                    ft.TextButton("Cancel", on_click=lambda e: close_dialog(self._page_ref)),
                     ft.FilledButton("Scan and Update", on_click=on_scan_and_update),
                 ],
                 actions_alignment=ft.MainAxisAlignment.END,
@@ -2595,7 +2572,18 @@ class MainView(ft.Column):
             self.logger.info(f"Using scan results from {age_str}")
 
         # Run update ONLY (use cached scan results)
-        await self._execute_bulk_update(self.last_scan_results)
+        await self._execute_bulk_update(await self._active_scan_results())
+
+    async def _active_scan_results(self) -> dict:
+        """Last scan results without switched-off Steam libraries and removed folders."""
+        results = self.last_scan_results or {}
+        is_hidden = await anyio.to_thread.run_sync(hidden_game_filter, limiter=thread_io)
+        if is_hidden is None:
+            return results
+        return {
+            launcher: [dll for dll in dlls if not is_hidden(launcher, str(dll))]
+            for launcher, dlls in results.items()
+        }
 
     def _effective_scope(self) -> frozenset[str]:
         """The scope this run will use — the override, or saved preferences."""
@@ -2727,7 +2715,7 @@ class MainView(ft.Column):
                 actions=[
                     ft.FilledButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog()
+                        on_click=lambda e: close_dialog(self._page_ref)
                     ),
                 ],
             )
@@ -2789,6 +2777,7 @@ class MainView(ft.Column):
             # reusable by every later update and survive a restart.
             self.last_scan_results = dll_dict
             await self._save_scan_cache()
+            await self._reload_games()
 
             if not sum(len(dlls) for dlls in dll_dict.values()):
                 self.logger.warning("No games found to update")
@@ -2858,7 +2847,7 @@ class MainView(ft.Column):
                 actions=[
                     ft.FilledButton(
                         "OK",
-                        on_click=lambda e: self._page_ref.pop_dialog()
+                        on_click=lambda e: close_dialog(self._page_ref)
                     ),
                 ],
             )
@@ -3016,6 +3005,35 @@ class MainView(ft.Column):
             duration=4000,
         )
 
+    async def _on_steam_library_toggled(self, path: str, enabled: bool) -> None:
+        """Tell the user what switching a Steam library on or off did."""
+        if enabled:
+            await self._show_snackbar(f"{path} is on — rescan to pick up new games", duration=4000)
+        else:
+            await self._show_snackbar(
+                f"{path} is off — its games are hidden and won't be updated. Backups are kept.",
+                duration=5000,
+            )
+        await self._after_folders_changed()
+
+    async def _after_folders_changed(self) -> None:
+        """Bring every other surface in line with a changed set of folders."""
+        self._update_launchers_configured_pill()
+        await self._reload_games()
+        # Hub stats and the app bar's "N need updates" pill.
+        await self._refresh_after_bulk_run()
+
+    async def _reload_games(self) -> None:
+        """Re-read the library: now if Games is on screen, else on its next visit."""
+        from dlss_updater.search_service import search_service
+
+        search_service.clear_index()
+        if self.games_view is None:
+            return
+        self.games_view._games_loaded = False
+        if is_view_attached(self.games_view):
+            await self.games_view.load_games(force=True)
+
     async def _on_launcher_path_removed(
         self,
         launcher_name: str,
@@ -3026,27 +3044,27 @@ class MainView(ft.Column):
 
         Shows a snackbar with an Undo action that re-adds the removed path.
         """
-        # The card already mutated its own current_paths before this callback
-        # fires — refresh the header's configured count now so it doesn't lag.
-        self._update_launchers_configured_pill()
-
         if launcher_enum is None or path is None:
-            await self._show_rescan_snackbar(f"Path removed from {launcher_name}")
+            await self._show_rescan_snackbar(f"Folder removed from {launcher_name}")
+            await self._after_folders_changed()
             return
 
         async def on_undo(e):
-            config_manager.add_launcher_path(launcher_enum, path)
+            ft.context.disable_auto_update()
+            await anyio.to_thread.run_sync(
+                add_launcher_folder, launcher_enum, path, limiter=thread_io
+            )
             card = self.launcher_cards.get(launcher_enum)
             if card:
-                await card.set_paths(config_manager.get_launcher_paths(launcher_enum))
-            self._update_launchers_configured_pill()
-            await self._show_snackbar(f"Path restored for {launcher_name}")
+                await card.refresh_folders()
+            await self._show_snackbar(f"Folder restored for {launcher_name}")
+            await self._after_folders_changed()
 
         from dlss_updater.ui_flet.theme.colors import MD3Colors
         is_dark = self.theme_manager.is_dark
         snackbar = ft.SnackBar(
             content=ft.Text(
-                f"Path removed from {launcher_name} — rescan to update the game list",
+                f"Folder removed from {launcher_name} — its games are hidden. Backups are kept.",
                 color=ft.Colors.WHITE,
             ),
             bgcolor=MD3Colors.get_themed("snackbar_bg", is_dark),
@@ -3063,6 +3081,7 @@ class MainView(ft.Column):
         # show_snackbar() because this one needs persist=False and a themed
         # action colour, which the helper doesn't expose.
         self._page_ref.show_dialog(snackbar)
+        await self._after_folders_changed()
 
     async def _cleanup_games_view(self):
         """Release Games view resources based on user preference.

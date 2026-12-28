@@ -17,6 +17,7 @@ from typing import Any, NamedTuple, TYPE_CHECKING
 import anyio
 import flet as ft
 
+from dlss_updater.ui_flet.components.dialogs import close_dialog
 from dlss_updater.concurrency_limiters import thread_io, io_heavy
 
 from dlss_updater import dll_repository
@@ -32,7 +33,7 @@ from dlss_updater.ui_flet.theme.theme_aware import ThemeAwareMixin, get_theme_re
 from dlss_updater.ui_flet.async_updater import AsyncUpdateCoordinator
 from dlss_updater.ui_flet.hyper_parallel_loader import HyperParallelLoader, LoadTask
 from dlss_updater.config import is_dll_cache_ready, config_manager
-from dlss_updater.search_service import search_service
+from dlss_updater.search_service import fuzzy_name_matches, search_service
 from dlss_updater.task_registry import register_task
 
 # PERFORMANCE: Progressive loading constants
@@ -354,6 +355,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
         on_scope_changed=None,
         on_ignore_changed=None,
         on_rescanned=None,
+        on_scan=None,
     ):
         super().__init__()
         self._page_ref = page
@@ -376,6 +378,8 @@ class GamesView(ThemeAwareMixin, ft.Column):
         # own "scanned Xm ago" (read from scan_cache.json, not the database)
         # does not sit a day behind the Games header saying "scanned 0m ago".
         self._on_rescanned = on_rescanned
+        # MainView.run_scan - the empty state's button.
+        self._on_scan = on_scan
         self.expand = True
         self.spacing = 0
 
@@ -405,6 +409,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
 
         # Search state
         self.search_query: str = ""
+        self._fuzzy_card_ids: set[int] = set()  # see _find_fuzzy_cards()
         self._search_generation: int = 0
         self.search_bar: GameSearchBar | None = None
 
@@ -982,27 +987,65 @@ class GamesView(ThemeAwareMixin, ft.Column):
         )
 
         # Empty state
+        # Colour roles, not hex values: the client re-resolves them on a theme
+        # change, so neither message needs repainting.
         self.empty_state = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Icon(ft.Icons.VIDEOGAME_ASSET_OFF, size=64, color=ft.Colors.GREY),
-                    ft.Text(
-                        "No games found",
-                        size=20,
-                        weight=ft.FontWeight.BOLD,
-                        color=ft.Colors.GREY,
+                    ft.Container(
+                        content=ft.Icon(ft.Icons.VIDEOGAME_ASSET, size=40, color=ft.Colors.PRIMARY),
+                        width=88,
+                        height=88,
+                        border_radius=44,
+                        bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.PRIMARY),
+                        alignment=ft.Alignment.CENTER,
                     ),
                     ft.Text(
-                        "Click 'Scan for Games' in the Launchers view",
-                        size=14,
-                        color=ft.Colors.GREY,
+                        "No games yet",
+                        size=18,
+                        weight=ft.FontWeight.W_600,
+                        color=ft.Colors.ON_SURFACE,
+                    ),
+                    ft.Text(
+                        "Scan your launchers to find games with DLLs that can be updated.",
+                        size=13,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                    ft.FilledButton(
+                        "Scan for games",
+                        icon=ft.Icons.SEARCH,
+                        tooltip="Scan for games (F5)",
+                        on_click=self._on_empty_scan_clicked,
                     ),
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                alignment=ft.MainAxisAlignment.CENTER,
                 spacing=12,
             ),
             alignment=ft.Alignment.CENTER,
             expand=True,
+        )
+
+        # Shown over a tab whose games are all filtered out (_sync_no_matches).
+        self.no_matches_text = ft.Text(
+            "", size=16, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER
+        )
+        self.no_matches = ft.Container(
+            content=ft.Column(
+                controls=[
+                    ft.Icon(ft.Icons.SEARCH_OFF, size=40, color=ft.Colors.ON_SURFACE_VARIANT),
+                    self.no_matches_text,
+                ],
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                tight=True,
+                spacing=12,
+            ),
+            alignment=ft.Alignment.CENTER,
+            left=0,
+            right=0,
+            top=140,
+            visible=False,
         )
 
         # Loading indicator
@@ -1035,6 +1078,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
                     self.empty_state,
                     self.loading_indicator,
                     self.tabs_container,
+                    self.no_matches,
                 ],
                 expand=True,
             ),
@@ -2323,14 +2367,21 @@ class GamesView(ThemeAwareMixin, ft.Column):
             self.logger.warning(f"Error loading uncached images: {e}")
 
     def _on_tab_changed(self, e):
-        """Tab change needs no update at all.
+        """Tab change needs no view update.
 
         Each launcher has its own grid in the TabBarView, so card visibility
         never depends on the selected tab (see _apply_visibility), and the
         chip counts / subtitle are library-wide. The client already shows the
-        new tab; suppress the handler's trailing whole-page auto-update.
+        new tab; suppress the handler's trailing whole-page auto-update. Only
+        the "no games match" message depends on the tab.
         """
         ft.context.disable_auto_update()
+        launcher = self._get_current_launcher()
+        matching = sum(
+            1 for c in self.game_cards.values() if c.visible and c.game.launcher == launcher
+        )
+        if self._sync_no_matches(matching):
+            self.no_matches.update()
 
     async def _load_remaining_cards_progressive(
         self,
@@ -2497,6 +2548,12 @@ class GamesView(ThemeAwareMixin, ft.Column):
             if done.is_set():
                 return
 
+    async def _on_empty_scan_clicked(self, e) -> None:
+        """Empty state's button. The scan reloads this view when it finishes."""
+        ft.context.disable_auto_update()
+        if self._on_scan is not None:
+            await self._on_scan()
+
     async def _on_refresh_clicked(self, e):
         """Handle refresh button click: spin the icon for as long as it runs."""
         if self._refreshing:
@@ -2639,9 +2696,8 @@ class GamesView(ThemeAwareMixin, ft.Column):
             return False
 
         # Search query filter (match display name, like the suggestions do)
-        if self.search_query:
-            query = self.search_query.lower()
-            if query not in card.game.name.lower() and query not in card.game.display_name.lower():
+        if self.search_query and not self._name_contains(card, self.search_query.lower()):
+            if id(card) not in self._fuzzy_card_ids:
                 return False
 
         # Status chip filters
@@ -2653,6 +2709,23 @@ class GamesView(ThemeAwareMixin, ft.Column):
             return False
 
         return True
+
+    @staticmethod
+    def _name_contains(card: GameCard, query: str) -> bool:
+        return query in card.game.name.lower() or query in card.game.display_name.lower()
+
+    def _find_fuzzy_cards(self) -> set[int]:
+        """ids of the cards a misspelt search probably means.
+
+        Empty whenever anything matches the text as typed, so a correct search
+        never picks up look-alikes.
+        """
+        query = self.search_query.lower()
+        cards = list(self.game_cards.values())
+        if not query or any(self._name_contains(c, query) for c in cards):
+            return set()
+        matches = fuzzy_name_matches(query, [c.game.display_name for c in cards])
+        return {id(cards[i]) for i in matches}
 
     def _on_status_chip_select(self, e):
         """Handle a status filter chip toggle (visibility-only, no rebuild)."""
@@ -2690,6 +2763,9 @@ class GamesView(ThemeAwareMixin, ft.Column):
             if query in lowered and lowered not in seen:
                 matched.append((name, lowered))
                 seen.add(lowered)
+        if not matched:
+            names = [name for name, _ in self._suggestion_names]
+            return list(dict.fromkeys(names[i] for i in fuzzy_name_matches(query, names)))
         # Prefix matches first, then alphabetical
         matched.sort(key=lambda m: (not m[1].startswith(query), m[1]))
         return [name for name, _ in matched]
@@ -2714,6 +2790,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
         """
         current_launcher = self._get_current_launcher()
         matching = 0
+        self._fuzzy_card_ids = self._find_fuzzy_cards()
 
         for card in self.game_cards.values():
             visible = self._card_passes_filters(card)
@@ -2721,7 +2798,31 @@ class GamesView(ThemeAwareMixin, ft.Column):
             if visible and (not current_launcher or card.game.launcher == current_launcher):
                 matching += 1
 
+        self._sync_no_matches(matching)
         return matching
+
+    def _sync_no_matches(self, matching: int) -> bool:
+        """Say so when the filters hide every game in this tab. True if it changed."""
+        filtering = bool(
+            self.search_query
+            or self._filter_needs_update
+            or self._filter_up_to_date
+            or self._filter_has_backups
+        )
+        visible = filtering and matching == 0
+        text = (
+            f"No games match \u201c{self.search_query}\u201d" if self.search_query
+            else "No games match these filters"
+        )
+        changed = visible != self.no_matches.visible or text != self.no_matches_text.value
+        self.no_matches.visible = visible
+        self.no_matches_text.value = text
+        return changed
+
+    async def focus_search(self) -> None:
+        """Open the search box ready for typing (Ctrl+F)."""
+        if self.search_bar is not None and is_view_attached(self):
+            await self.search_bar.open()
 
     # ===== Ignore List Methods =====
 
@@ -2929,6 +3030,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
 
     async def _on_delete_all_clicked(self, e):
         """Handle delete all games button click"""
+        ft.context.disable_auto_update()
         # Count current games
         total_games = sum(len(games) for games in self.games_by_launcher.values())
 
@@ -2940,7 +3042,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
             )
             # Add actions after dialog variable exists
             info_dialog.actions = [
-                ft.TextButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+                ft.TextButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
             ]
             self._page_ref.show_dialog(info_dialog)
             return
@@ -2978,7 +3080,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
         confirm_dialog.actions = [
             ft.TextButton(
                 "Cancel",
-                on_click=lambda e: self._page_ref.pop_dialog(),
+                on_click=lambda e: close_dialog(self._page_ref),
             ),
             ft.Button(
                 "Delete All",
@@ -3034,7 +3136,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
             success_dialog.actions = [
                 ft.TextButton(
                     "OK",
-                    on_click=lambda e: self._page_ref.pop_dialog(),
+                    on_click=lambda e: close_dialog(self._page_ref),
                 ),
             ]
             self._page_ref.show_dialog(success_dialog)
@@ -3058,7 +3160,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
             error_dialog.actions = [
                 ft.TextButton(
                     "OK",
-                    on_click=lambda e: self._page_ref.pop_dialog(),
+                    on_click=lambda e: close_dialog(self._page_ref),
                 ),
             ]
             self._page_ref.show_dialog(error_dialog)
@@ -3413,7 +3515,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
         )
         # Add actions after dialog exists
         results_dialog.actions = [
-            ft.TextButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+            ft.TextButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
         ]
         self._page_ref.show_dialog(results_dialog)
 
@@ -3424,7 +3526,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
             content=ft.Text(message),
         )
         error_dialog.actions = [
-            ft.TextButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+            ft.TextButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
         ]
         self._page_ref.show_dialog(error_dialog)
 
@@ -3512,11 +3614,13 @@ class GamesView(ThemeAwareMixin, ft.Column):
         )
 
         def on_cancel(e):
+            ft.context.disable_auto_update()
             result[0] = False
             self._page_ref.pop_dialog()
             confirmed.set()
 
         def on_confirm(e):
+            ft.context.disable_auto_update()
             result[0] = True
             self._page_ref.pop_dialog()
             confirmed.set()
@@ -3608,7 +3712,7 @@ class GamesView(ThemeAwareMixin, ft.Column):
             ),
         )
         results_dialog.actions = [
-            ft.TextButton("OK", on_click=lambda e: self._page_ref.pop_dialog()),
+            ft.TextButton("OK", on_click=lambda e: close_dialog(self._page_ref)),
         ]
         self._page_ref.show_dialog(results_dialog)
 

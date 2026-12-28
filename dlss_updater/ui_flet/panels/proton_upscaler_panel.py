@@ -319,6 +319,7 @@ class ProtonUpscalerPanel(ThemeAwareMixin, PanelContentBase):
         self._safe_update(self._command_field)
 
     async def _copy_to_clipboard(self, e):
+        ft.context.disable_auto_update()
         if self._command_field and self._command_field.value:
             try:
                 await ft.Clipboard().set(self._command_field.value)

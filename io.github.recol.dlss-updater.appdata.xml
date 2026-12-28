@@ -64,6 +64,22 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="5.4.0" date="2026-12-28">
+      <description>
+        <p>Every Steam library found automatically, no folder limit, and typo-tolerant search</p>
+        <ul>
+          <li>All Steam libraries are found automatically, on any number of drives, by reading Steam's own library list on every scan</li>
+          <li>The limit of 5 folders per launcher is gone</li>
+          <li>Steam libraries can be switched off one by one: their games are hidden and not scanned or updated, and their backups are kept</li>
+          <li>Each launcher has a folder list showing how many games are in each folder and whether it can be reached. Removing a folder hides its games right away and keeps their backups</li>
+          <li>Game search forgives typos, Ctrl+F opens it from any page, and F5 scans for games</li>
+          <li>The Games page picks up new games as soon as a scan finishes, and has a scan button when it is empty</li>
+          <li>Typing and closing dialogs are more responsive with large libraries</li>
+          <li>The Add Folder dialog now shows its error messages, and version badges are no longer cut off in long launcher game lists</li>
+          <li>Updated the UI framework (Flet) to 1.2.2 and the other bundled libraries to their latest releases</li>
+        </ul>
+      </description>
+    </release>
     <release version="5.3.0" date="2026-12-20">
       <description>
         <p>Performance release: faster scans, safer updates and a lighter Games page</p>

@@ -88,7 +88,7 @@ def test_open_explorer_failure_shows_snackbar(monkeypatch):
     "detected, added, expected",
     [
         ("C:/Epic", True, "Detected: C:/Epic"),
-        ("C:/Epic", False, "Path already configured or at limit"),
+        ("C:/Epic", False, "Path already configured"),
         (None, False, "Could not auto-detect path"),
     ],
 )
@@ -100,25 +100,20 @@ def test_auto_detect_shows_snackbar_and_flushes_card_once(monkeypatch, detected,
     card = _card_stub()
     calls = []
 
-    def _apply(_is_dark):
-        calls.append("apply")
-
-    async def _display():
-        calls.append("display")  # the real one ends with the card's self.update()
+    async def _refresh():
+        calls.append("refresh")  # the real one ends with the card's self.update()
 
     def _update():
         calls.append("update")
 
-    card._apply_configured_state = _apply
-    card._update_paths_display = _display
+    card.refresh_folders = _refresh
     card.update = _update
 
     asyncio.run(LauncherCard._on_auto_detect(card, None))
 
     assert _snack_texts(card._page_ref) == [expected]
-    # Configured-state before the display refresh (whose update flushes both),
-    # and no extra card update on top.
-    assert calls == (["apply", "display"] if detected and added else [])
+    # One refresh (which flushes the card), and no extra card update on top.
+    assert calls == (["refresh"] if detected and added else [])
 
 
 # ------------------------------------------------------------ DLSSOverlayDialog

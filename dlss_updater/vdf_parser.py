@@ -197,6 +197,25 @@ class VDFParser:
             cls.parse_library_folders_sync, vdf_path, limiter=thread_io
         )
 
+    @classmethod
+    def library_roots_sync(cls, vdf_path: Path) -> list[Path]:
+        """Every library ROOT the file lists, whether or not it exists right now.
+
+        Unlike :meth:`parse_library_folders_sync` nothing is dropped, so an
+        unplugged drive can be reported as unavailable. A missing or malformed
+        file yields ``[]``.
+        """
+        data = cls.parse_file_sync(vdf_path)
+        roots: list[Path] = []
+        for key, value in data.get('libraryfolders', data.get('LibraryFolders', data)).items():
+            if isinstance(value, dict):
+                value = value.get('path')
+            elif not key.isdigit():
+                continue  # old format: "1" "D:\\SteamLibrary" beside stats keys
+            if isinstance(value, str) and value:
+                roots.append(Path(value.replace('\\\\', '\\')))
+        return roots
+
     # ------------------------------------------------------------------
     # appmanifest_*.acf
     # ------------------------------------------------------------------
@@ -361,11 +380,15 @@ class VDFParser:
         Returns:
             List of game dicts with: app_id, name, path, steamapps_dir
         """
-        games: list[dict[str, Any]] = []
-
         steamapps_dirs = await anyio.to_thread.run_sync(
             cls.steamapps_dirs_sync, Path(steam_path), limiter=thread_io
         )
+        return await cls.enumerate_libraries(steamapps_dirs)
+
+    @classmethod
+    async def enumerate_libraries(cls, steamapps_dirs: list[Path]) -> list[dict[str, Any]]:
+        """:meth:`enumerate_steam_games` for an explicit list of ``steamapps`` dirs."""
+        games: list[dict[str, Any]] = []
 
         if not steamapps_dirs:
             logger.warning("No Steam library folders found")

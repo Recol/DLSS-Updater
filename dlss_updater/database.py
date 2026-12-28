@@ -1092,11 +1092,29 @@ class DatabaseManager:
                     games_by_launcher[game.launcher] = []
                 games_by_launcher[game.launcher].append(game)
 
-            return games_by_launcher
+            return self._drop_hidden_games(games_by_launcher)
 
         except Exception as e:
             logger.error(f"Error getting games by launcher: {e}", exc_info=True)
             return {}
+
+    @staticmethod
+    def _drop_hidden_games(games_by_launcher: dict[str, list[Game]]) -> dict[str, list[Game]]:
+        """Hide games in switched-off Steam libraries and in removed folders.
+
+        The rows stay in the database, so their backups remain restorable and
+        the games come straight back when the folder does.
+        """
+        from dlss_updater.launcher_folders import hidden_game_filter
+
+        is_hidden = hidden_game_filter()
+        if is_hidden is None:
+            return games_by_launcher
+        kept = {
+            name: [game for game in games if not is_hidden(name, game.path)]
+            for name, games in games_by_launcher.items()
+        }
+        return {name: games for name, games in kept.items() if games}
 
     async def get_all_games_by_launcher(self) -> dict[str, list[Game]]:
         """Get all games grouped by launcher without merging duplicates.
@@ -1139,7 +1157,7 @@ class DatabaseManager:
                     games_by_launcher[game.launcher] = []
                 games_by_launcher[game.launcher].append(game)
 
-            return games_by_launcher
+            return self._drop_hidden_games(games_by_launcher)
 
         except Exception as e:
             logger.error(f"Error getting all games by launcher: {e}", exc_info=True)
@@ -4471,6 +4489,11 @@ class DatabaseManager:
                     resolution_source=row[7]
                 ))
 
+            from dlss_updater.launcher_folders import hidden_game_filter
+
+            is_hidden = hidden_game_filter()
+            if is_hidden is not None:
+                games = [g for g in games if not is_hidden(g.launcher, g.path)]
             return games
 
         except Exception as e:
@@ -4487,6 +4510,12 @@ class DatabaseManager:
         cursor = conn.cursor()
 
         try:
+            from dlss_updater.launcher_folders import hidden_game_filter
+
+            is_hidden = hidden_game_filter()
+            if is_hidden is not None:
+                cursor.execute("SELECT launcher, path FROM games")
+                return sum(1 for launcher, path in cursor if not is_hidden(launcher, path))
             cursor.execute("SELECT COUNT(*) FROM games")
             row = cursor.fetchone()
             return row[0] if row else 0
@@ -4501,13 +4530,13 @@ class DatabaseManager:
     def get_configured_launchers_count_sync(self) -> int:
         """Count launchers that have configured paths (sync, for HyperParallelLoader)."""
         try:
-            from dlss_updater.config import config_manager, LauncherPathName
-            count = 0
-            for launcher in LauncherPathName:
-                paths = config_manager.get_launcher_paths(launcher)
-                if paths:
-                    count += 1
-            return count
+            from dlss_updater.config import LauncherPathName
+            from dlss_updater.launcher_folders import get_launcher_folders
+
+            return sum(
+                1 for launcher in LauncherPathName
+                if any(not folder.excluded for folder in get_launcher_folders(launcher))
+            )
         except Exception as e:
             logger.error(f"Error counting configured launchers: {e}", exc_info=True)
             return 0

@@ -215,6 +215,8 @@ def _view(*, show_ignored: bool = True, cards=None, launcher: str | None = None)
         _on_ignore_changed=None,
     )
     view._get_current_launcher = lambda: launcher
+    view._find_fuzzy_cards = lambda: set()
+    view._sync_no_matches = lambda matching: False
     view._card_passes_filters = lambda card: GamesView._card_passes_filters(view, card)
     view._apply_visibility = lambda: GamesView._apply_visibility(view)
     view._refresh_filters_and_counts = lambda: GamesView._refresh_filters_and_counts(view)

@@ -93,6 +93,7 @@ class DLLGroupDialog(ThemeAwareMixin):
 
     def _close_dialog(self, e=None):
         """Close dialog and unregister from theme system."""
+        ft.context.disable_auto_update()
         self._unregister_theme_aware()
         if self.dialog:
             self._page_ref.pop_dialog()
